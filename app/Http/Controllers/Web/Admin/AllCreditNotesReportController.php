@@ -14,6 +14,7 @@ use App\Services\ShopInvoices\ShopCreditNoteReportService;
 use App\Services\Warehouse\WarehouseCreditNoteReportService;
 use App\Support\SpreadsheetSanitizer;
 use Barryvdh\DomPDF\Facade\Pdf;
+use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Response;
@@ -89,9 +90,19 @@ class AllCreditNotesReportController extends Controller
         ])->setPaper('a4', 'portrait')->download($filename);
     }
 
-    public function exportSummaryPdf(AllCreditNotesReportRequest $request): Response
+    private const MAX_SUMMARY_PDF_DAYS = 366;
+
+    public function exportSummaryPdf(AllCreditNotesReportRequest $request): Response|RedirectResponse
     {
         $filters = $this->reportService->resolveFilters($request->validated(), $request->user());
+        $days = Carbon::parse($filters['from_date'])->diffInDays(Carbon::parse($filters['to_date'])) + 1;
+
+        if ($days > self::MAX_SUMMARY_PDF_DAYS) {
+            return redirect()
+                ->route('admin.cashbook.reports.all-credit-notes', $request->validated())
+                ->with('error', 'Summary PDF is limited to '.self::MAX_SUMMARY_PDF_DAYS." days ({$days} days selected). Please narrow your date range or use Summary Excel / CSV export.");
+        }
+
         $report = $this->reportService->buildSummaryReport($filters);
 
         $filename = SpreadsheetSanitizer::buildFilename(
