@@ -8,6 +8,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Shop;
 use App\Models\TrayMovement;
 use App\Models\TrayType;
+use App\Services\Tray\TrayBalanceService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -15,6 +16,8 @@ use Illuminate\Validation\ValidationException;
 
 class TrayMovementController extends Controller
 {
+    public function __construct(private readonly TrayBalanceService $balanceService) {}
+
     /**
      * Get daily tray table overview for selected date.
      * Table cells show NET = SENT - RETURNED.
@@ -153,36 +156,31 @@ class TrayMovementController extends Controller
         $shopId = (int) $validated['shop_id'];
         $date = $validated['date'];
 
-        // Validate return rule for each tray type
-        foreach ($validated['trays'] as $trayItem) {
-            $typeId = (int) $trayItem['tray_type_id'];
-            $requestedReturnQty = (int) $trayItem['quantity'];
-
-            if ($requestedReturnQty === 0) {
-                continue;
-            }
-
-            // Total sent across all history
-            $totalSent = (int) TrayMovement::where('shop_id', $shopId)
-                ->where('tray_type_id', $typeId)
-                ->sum('sent_qty');
-
-            // Total returned across all history excluding current date record
-            $otherReturned = (int) TrayMovement::where('shop_id', $shopId)
-                ->where('tray_type_id', $typeId)
-                ->where('date', '!=', $date)
-                ->sum('returned_qty');
-
-            $currentBalance = $totalSent - $otherReturned;
-
-            if ($requestedReturnQty > $currentBalance) {
-                throw ValidationException::withMessages([
-                    'trays' => ['Return quantity is greater than current tray balance.'],
-                ]);
-            }
-        }
-
         DB::transaction(function () use ($shopId, $date, $validated) {
+            // Serialize concurrent API and Admin returns for this shop
+            Shop::query()->whereKey($shopId)->lockForUpdate()->first();
+
+            // Validate return rule for each tray type inside the lock
+            foreach ($validated['trays'] as $trayItem) {
+                $typeId = (int) $trayItem['tray_type_id'];
+                $requestedReturnQty = (int) $trayItem['quantity'];
+
+                if ($requestedReturnQty === 0) {
+                    continue;
+                }
+
+                // Authoritative balance across tray_movements + tray_ledger_entries
+                // excluding current date's tray_movements.returned_qty (daily overwrite semantics)
+                $balanceInfo = $this->balanceService->getShopTrayBalance($shopId, $typeId, $date);
+                $currentBalance = $balanceInfo['holding'];
+
+                if ($requestedReturnQty > $currentBalance) {
+                    throw ValidationException::withMessages([
+                        'trays' => ['Return quantity is greater than current tray balance.'],
+                    ]);
+                }
+            }
+
             foreach ($validated['trays'] as $trayItem) {
                 $typeId = (int) $trayItem['tray_type_id'];
                 $qty = (int) $trayItem['quantity'];
@@ -217,41 +215,19 @@ class TrayMovementController extends Controller
 
         $shopId = (int) $request->input('shop_id');
         $shop = Shop::findOrFail($shopId);
+        $card = $this->balanceService->getShopCard($shopId);
 
-        $trayTypes = TrayType::query()->where('is_active', true)->orderBy('id')->get();
+        $traysResult = collect($card['breakdown'] ?? [])->map(fn ($b) => [
+            'tray_type_id' => $b['tray_type_id'],
+            'name' => $b['name'],
+            'sent' => $b['sent'],
+            'returned' => $b['returned'],
+            'adjustments' => $b['adjustments'],
+            'held' => $b['holding'],
+            'balance' => $b['holding'],
+        ])->values()->all();
 
-        $movementsSummary = TrayMovement::query()
-            ->select('tray_type_id', DB::raw('SUM(sent_qty) as total_sent'), DB::raw('SUM(returned_qty) as total_returned'))
-            ->where('shop_id', $shopId)
-            ->groupBy('tray_type_id')
-            ->get()
-            ->keyBy('tray_type_id');
-
-        $traysResult = [];
-        $totalBalance = 0;
-
-        foreach ($trayTypes as $type) {
-            $sent = 0;
-            $returned = 0;
-
-            if ($movementsSummary->has($type->id)) {
-                $summary = $movementsSummary->get($type->id);
-                $sent = (int) $summary->total_sent;
-                $returned = (int) $summary->total_returned;
-            }
-
-            $bal = $sent - $returned;
-            $totalBalance += $bal;
-
-            $traysResult[] = [
-                'tray_type_id' => $type->id,
-                'name' => $type->name,
-                'sent' => $sent,
-                'returned' => $returned,
-                'held' => $bal,
-                'balance' => $bal,
-            ];
-        }
+        $totalBalance = (int) ($card['total_holding'] ?? 0);
 
         return response()->json([
             'shop_id' => $shop->id,

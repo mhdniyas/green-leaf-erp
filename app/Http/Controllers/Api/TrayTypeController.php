@@ -6,33 +6,23 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\TrayType;
+use App\Services\Tray\TrayBalanceService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
 class TrayTypeController extends Controller
 {
+    public function __construct(private readonly TrayBalanceService $balanceService) {}
+
     /**
      * Get list of tray types.
      */
     public function index(Request $request): JsonResponse
     {
-        $query = TrayType::query();
-
-        if (! $request->boolean('include_inactive')) {
-            $query->where('is_active', true);
-        }
-
-        $types = $query->orderBy('id')->get();
+        $onlyActive = $request->boolean('include_inactive') ? null : true;
 
         return response()->json([
-            'data' => $types->map(fn (TrayType $type) => [
-                'id' => $type->id,
-                'name' => $type->name,
-                'total_owned' => (int) $type->total_owned,
-                'with_shops' => $type->with_shops,
-                'in_warehouse' => $type->in_warehouse,
-                'is_active' => (bool) $type->is_active,
-            ]),
+            'data' => $this->balanceService->getTrayTypeSummaries($onlyActive)->values(),
         ]);
     }
 

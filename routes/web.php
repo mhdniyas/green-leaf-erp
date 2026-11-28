@@ -1179,10 +1179,16 @@ Route::middleware('auth')->group(function () {
             // ── Inventory Section ──────────────────────────────────────────
             Route::prefix('assets/trays')->name('assets.trays.')->group(function () {
                 Route::get('/', [AdminTrayAssetController::class, 'index'])->name('index')->middleware('can:cashbook.inventory.view');
+                Route::get('/pdf', [AdminTrayAssetController::class, 'completePdf'])->name('pdf')->middleware('can:cashbook.inventory.view');
                 Route::post('/', [AdminTrayAssetController::class, 'store'])->name('store')->middleware('can:cashbook.inventory.manage');
                 Route::get('/{trayType}', [AdminTrayAssetController::class, 'show'])->name('show')->middleware('can:cashbook.inventory.view');
                 Route::get('/{trayType}/edit', [AdminTrayAssetController::class, 'edit'])->name('edit')->middleware('can:cashbook.inventory.manage');
                 Route::put('/{trayType}', [AdminTrayAssetController::class, 'update'])->name('update')->middleware('can:cashbook.inventory.manage');
+                Route::get('/shop/{shop}/history', [AdminTrayAssetController::class, 'shopHistory'])->name('shop-history')->middleware('can:cashbook.inventory.view');
+                Route::get('/shop/{shop}/pdf', [AdminTrayAssetController::class, 'shopPdf'])->name('shop-pdf')->middleware('can:cashbook.inventory.view');
+                Route::post('/shop/{shop}/receive', [AdminTrayAssetController::class, 'receiveTrays'])->name('shop-receive')->middleware('can:cashbook.inventory.manage');
+                Route::post('/shop/{shop}/adjust', [AdminTrayAssetController::class, 'adjustBalance'])->name('shop-adjust')->middleware('can:cashbook.inventory.manage');
+                Route::post('/ledger/{entry}/reverse', [AdminTrayAssetController::class, 'reverseLedgerEntry'])->name('ledger-reverse')->middleware('can:cashbook.inventory.manage');
                 Route::get('/shop/{shop}/date/{date}/edit', [AdminTrayAssetController::class, 'editShopDate'])->name('shop-date.edit')->middleware('can:cashbook.inventory.manage');
                 Route::put('/shop/{shop}/date/{date}', [AdminTrayAssetController::class, 'updateShopDate'])->name('shop-date.update')->middleware('can:cashbook.inventory.manage');
             });

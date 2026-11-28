@@ -37,15 +37,22 @@ class TrayType extends Model
         return $this->hasMany(TrayMovement::class);
     }
 
+    public function ledgerEntries(): HasMany
+    {
+        return $this->hasMany(TrayLedgerEntry::class);
+    }
+
     /**
-     * Total trays currently with shops (all sent - all returned).
+     * Total trays currently with shops (all sent - all returned + net adjustments).
      */
     public function getWithShopsAttribute(): int
     {
         $sent = (int) $this->movements()->sum('sent_qty');
-        $returned = (int) $this->movements()->sum('returned_qty');
+        $returned = (int) $this->movements()->sum('returned_qty')
+            + (int) $this->ledgerEntries()->sum('returned_qty');
+        $adjustments = (int) $this->ledgerEntries()->sum('adjustment_qty');
 
-        return max(0, $sent - $returned);
+        return $sent - $returned + $adjustments;
     }
 
     /**
