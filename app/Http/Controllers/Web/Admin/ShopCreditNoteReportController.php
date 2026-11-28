@@ -93,14 +93,24 @@ class ShopCreditNoteReportController extends Controller
         ])->setPaper('a4', 'portrait')->download($filename);
     }
 
+    private const MAX_DETAILED_EXCEL_NOTES = 2500;
+
     /**
      * Export Detailed Shop Credit Note Workbook (.xlsx).
      */
-    public function exportDetailedExcel(ShopCreditNoteReportRequest $request): BinaryFileResponse
+    public function exportDetailedExcel(ShopCreditNoteReportRequest $request): BinaryFileResponse|RedirectResponse
     {
         $this->ensureAuthorized($request->user());
 
         $filters = $this->reportService->resolveFilters($request->validated(), $request->user());
+        $totalNotes = (clone $this->reportService->baseEffectiveQuery($filters))->count();
+
+        if ($totalNotes > self::MAX_DETAILED_EXCEL_NOTES) {
+            return redirect()
+                ->route('admin.cashbook.reports.shops.credit-notes.report', $request->validated())
+                ->with('error', 'Detailed Excel is limited to '.self::MAX_DETAILED_EXCEL_NOTES." notes ({$totalNotes} matched). Please narrow your date range or use Detailed CSV / ZIP export.");
+        }
+
         $report = $this->reportService->buildDetailedReport($filters);
 
         $filename = SpreadsheetSanitizer::buildFilename(

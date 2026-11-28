@@ -33,13 +33,20 @@
             Summary reflects <span class="font-bold text-slate-700">finalized (Active)</span> notes within the selected filters. Drafts and voided notes are excluded.
         </div>
 
-        @can('create', \App\Models\WarehouseCreditNote::class)
-            <a href="{{ route('admin.cashbook.warehouse-credit-notes.create') }}"
-               class="inline-flex h-10 items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 text-xs font-bold text-white shadow-xs transition hover:bg-emerald-700">
-                <i data-lucide="plus" class="h-4 w-4"></i>
-                <span>New Warehouse Credit Note</span>
+        <div class="flex flex-wrap items-center gap-2">
+            <a href="{{ route('admin.cashbook.reports.warehouse.credit-notes') }}"
+               class="inline-flex h-10 items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-xs font-bold text-slate-700 shadow-xs transition hover:bg-slate-50">
+                <i data-lucide="bar-chart-3" class="h-4 w-4 text-emerald-600"></i>
+                <span>Report &amp; Exports</span>
             </a>
-        @endcan
+            @can('create', \App\Models\WarehouseCreditNote::class)
+                <a href="{{ route('admin.cashbook.warehouse-credit-notes.create') }}"
+                   class="inline-flex h-10 items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 text-xs font-bold text-white shadow-xs transition hover:bg-emerald-700">
+                    <i data-lucide="plus" class="h-4 w-4"></i>
+                    <span>New Warehouse Credit Note</span>
+                </a>
+            @endcan
+        </div>
     </div>
 
     {{-- Summary Cards --}}

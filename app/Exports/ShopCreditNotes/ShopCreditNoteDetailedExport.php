@@ -11,8 +11,8 @@ use App\Exports\ShopCreditNotes\Sheets\ShopSummarySheet;
 use App\Support\SpreadsheetSanitizer;
 use Carbon\Carbon;
 use Maatwebsite\Excel\Concerns\FromArray;
-use Maatwebsite\Excel\Concerns\ShouldAutoSize;
 use Maatwebsite\Excel\Concerns\WithColumnFormatting;
+use Maatwebsite\Excel\Concerns\WithColumnWidths;
 use Maatwebsite\Excel\Concerns\WithEvents;
 use Maatwebsite\Excel\Concerns\WithHeadings;
 use Maatwebsite\Excel\Concerns\WithMultipleSheets;
@@ -50,10 +50,15 @@ class ShopCreditNoteDetailedExport implements WithMultipleSheets
     }
 }
 
-class CreditNoteRegisterSheet implements FromArray, ShouldAutoSize, WithColumnFormatting, WithEvents, WithHeadings, WithStyles, WithTitle
+class CreditNoteRegisterSheet implements FromArray, WithColumnFormatting, WithColumnWidths, WithEvents, WithHeadings, WithStyles, WithTitle
 {
     /** @param array<int, array<string, mixed>> $rows */
     public function __construct(private readonly array $rows) {}
+
+    public function columnWidths(): array
+    {
+        return ['A' => 15, 'B' => 12, 'C' => 24, 'D' => 20, 'E' => 20, 'F' => 20, 'G' => 28, 'H' => 14, 'I' => 18, 'J' => 16, 'K' => 14];
+    }
 
     public function title(): string
     {
@@ -152,10 +157,15 @@ class CreditNoteRegisterSheet implements FromArray, ShouldAutoSize, WithColumnFo
     }
 }
 
-class InvoiceReconciliationSheet implements FromArray, ShouldAutoSize, WithColumnFormatting, WithEvents, WithHeadings, WithStyles, WithTitle
+class InvoiceReconciliationSheet implements FromArray, WithColumnFormatting, WithColumnWidths, WithEvents, WithHeadings, WithStyles, WithTitle
 {
     /** @param array<int, array<string, mixed>> $rows */
     public function __construct(private readonly array $rows) {}
+
+    public function columnWidths(): array
+    {
+        return ['A' => 20, 'B' => 14, 'C' => 12, 'D' => 24, 'E' => 20, 'F' => 18, 'G' => 20, 'H' => 20, 'I' => 20];
+    }
 
     public function title(): string
     {
@@ -248,10 +258,15 @@ class InvoiceReconciliationSheet implements FromArray, ShouldAutoSize, WithColum
     }
 }
 
-class ProductAdjustmentsSheet implements FromArray, ShouldAutoSize, WithColumnFormatting, WithEvents, WithHeadings, WithStyles, WithTitle
+class ProductAdjustmentsSheet implements FromArray, WithColumnFormatting, WithColumnWidths, WithEvents, WithHeadings, WithStyles, WithTitle
 {
     /** @param array<int, array<string, mixed>> $rows */
     public function __construct(private readonly array $rows) {}
+
+    public function columnWidths(): array
+    {
+        return ['A' => 15, 'B' => 12, 'C' => 24, 'D' => 20, 'E' => 20, 'F' => 14, 'G' => 26, 'H' => 12, 'I' => 15, 'J' => 15, 'K' => 15, 'L' => 16, 'M' => 20];
+    }
 
     public function title(): string
     {

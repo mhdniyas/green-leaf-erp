@@ -14,6 +14,7 @@ use App\Http\Controllers\Web\Admin\AdminProductPurchaserAllotmentController;
 use App\Http\Controllers\Web\Admin\AdminPurchaserBusinessDayController;
 use App\Http\Controllers\Web\Admin\AdminShopPurchasingVerificationController;
 use App\Http\Controllers\Web\Admin\AdminShopReportsController;
+use App\Http\Controllers\Web\Admin\AllCreditNotesReportController;
 use App\Http\Controllers\Web\Admin\Cashbook\AdminTrayAssetController;
 use App\Http\Controllers\Web\Admin\CashbookCategoryController;
 use App\Http\Controllers\Web\Admin\CashbookController;
@@ -38,6 +39,7 @@ use App\Http\Controllers\Web\Admin\MonthlyClosingSummaryController;
 use App\Http\Controllers\Web\Admin\OperatingExpenseSettingsController;
 use App\Http\Controllers\Web\Admin\ProductSellingPriceMatrixController;
 use App\Http\Controllers\Web\Admin\PurchaseCreditNoteController;
+use App\Http\Controllers\Web\Admin\PurchaseCreditNoteReportController;
 use App\Http\Controllers\Web\Admin\PurchaseProductFilterController;
 use App\Http\Controllers\Web\Admin\PurchaserMonthlySummaryController;
 use App\Http\Controllers\Web\Admin\SellingPriceCategoryController;
@@ -52,6 +54,7 @@ use App\Http\Controllers\Web\Admin\UserAccessController;
 use App\Http\Controllers\Web\Admin\UserController;
 use App\Http\Controllers\Web\Admin\WarehouseController;
 use App\Http\Controllers\Web\Admin\WarehouseCreditNoteController;
+use App\Http\Controllers\Web\Admin\WarehouseCreditNoteReportController;
 use App\Http\Controllers\Web\Auth\LoginController;
 use App\Http\Controllers\Web\Auth\ShopOwnerRegistrationController;
 use App\Http\Controllers\Web\BusinessDaySettingsController;
@@ -1322,6 +1325,17 @@ Route::middleware('auth')->group(function () {
                 Route::post('{creditNote:public_uuid}/void', [WarehouseCreditNoteController::class, 'void'])->name('void')->middleware('can:cashbook.warehouse-credit-notes.void');
             });
 
+            // ── Warehouse Credit Note Report & Exports ────────────────────────
+            Route::prefix('reports/warehouse/credit-notes')->name('reports.warehouse.credit-notes')->middleware('can:cashbook.warehouse-credit-notes.view')->group(function () {
+                Route::get('/', [WarehouseCreditNoteReportController::class, 'index']);
+                Route::get('export/detailed/pdf', [WarehouseCreditNoteReportController::class, 'exportDetailedPdf'])->name('.export.detailed.pdf');
+                Route::get('export/detailed/excel', [WarehouseCreditNoteReportController::class, 'exportDetailedExcel'])->name('.export.detailed.excel');
+                Route::get('export/detailed/csv', [WarehouseCreditNoteReportController::class, 'exportDetailedCsv'])->name('.export.detailed.csv');
+                Route::get('export/summary/pdf', [WarehouseCreditNoteReportController::class, 'exportSummaryPdf'])->name('.export.summary.pdf');
+                Route::get('export/summary/excel', [WarehouseCreditNoteReportController::class, 'exportSummaryExcel'])->name('.export.summary.excel');
+                Route::get('export/summary/csv', [WarehouseCreditNoteReportController::class, 'exportSummaryCsv'])->name('.export.summary.csv');
+            });
+
             // ── Purchase Credit Notes (Global Cashbook Listing & Vendor Picker) ──
             Route::prefix('purchase-credit-notes')->name('purchase-credit-notes.')->group(function () {
                 Route::get('/', [PurchaseCreditNoteController::class, 'index'])->name('index')->middleware('can:cashbook.reconciliation.view');
@@ -1329,6 +1343,29 @@ Route::middleware('auth')->group(function () {
                 Route::get('search-vendors', [PurchaseCreditNoteController::class, 'searchVendors'])->name('search-vendors')->middleware('can:cashbook.reconciliation.view');
                 Route::get('search-purchasers', [PurchaseCreditNoteController::class, 'searchPurchasers'])->name('search-purchasers')->middleware('can:cashbook.reconciliation.view');
                 Route::get('vendor-summary', [PurchaseCreditNoteController::class, 'vendorSummary'])->name('vendor-summary')->middleware('can:cashbook.reconciliation.view');
+            });
+
+            // ── Purchase Credit Note Report & Exports ─────────────────────────
+            Route::prefix('reports/purchase/credit-notes')->name('reports.purchase.credit-notes')->middleware('can:cashbook.reconciliation.view')->group(function () {
+                Route::get('/', [PurchaseCreditNoteReportController::class, 'index']);
+                Route::get('export/detailed/pdf', [PurchaseCreditNoteReportController::class, 'exportDetailedPdf'])->name('.export.detailed.pdf');
+                Route::get('export/detailed/excel', [PurchaseCreditNoteReportController::class, 'exportDetailedExcel'])->name('.export.detailed.excel');
+                Route::get('export/detailed/csv', [PurchaseCreditNoteReportController::class, 'exportDetailedCsv'])->name('.export.detailed.csv');
+                Route::get('export/summary/pdf', [PurchaseCreditNoteReportController::class, 'exportSummaryPdf'])->name('.export.summary.pdf');
+                Route::get('export/summary/excel', [PurchaseCreditNoteReportController::class, 'exportSummaryExcel'])->name('.export.summary.excel');
+                Route::get('export/summary/csv', [PurchaseCreditNoteReportController::class, 'exportSummaryCsv'])->name('.export.summary.csv');
+            });
+
+            // ── Consolidated All Credit Notes Report & Exports ─────────────────
+            Route::prefix('reports/all-credit-notes')->name('reports.all-credit-notes')->group(function () {
+                Route::get('/', [AllCreditNotesReportController::class, 'index']);
+                Route::get('daily-breakdown', [AllCreditNotesReportController::class, 'dailyBreakdown'])->name('.daily-breakdown');
+                Route::get('export/detailed/pdf', [AllCreditNotesReportController::class, 'exportDetailedPdf'])->name('.export.detailed.pdf');
+                Route::get('export/detailed/excel', [AllCreditNotesReportController::class, 'exportDetailedExcel'])->name('.export.detailed.excel');
+                Route::get('export/detailed/csv', [AllCreditNotesReportController::class, 'exportDetailedCsv'])->name('.export.detailed.csv');
+                Route::get('export/summary/pdf', [AllCreditNotesReportController::class, 'exportSummaryPdf'])->name('.export.summary.pdf');
+                Route::get('export/summary/excel', [AllCreditNotesReportController::class, 'exportSummaryExcel'])->name('.export.summary.excel');
+                Route::get('export/summary/csv', [AllCreditNotesReportController::class, 'exportSummaryCsv'])->name('.export.summary.csv');
             });
 
             // ── Green Leaf Monthly Reports ────────────────────────────────────

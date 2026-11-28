@@ -26,6 +26,9 @@
     <!-- Top Sub-Nav Header -->
     @include('admin.cashbook.reports.shops.partials.header', ['activeTab' => 'credit-note-report'])
 
+    <!-- Credit Note Reports Module Switcher -->
+    @include('admin.cashbook.reports.partials.credit_note_reports_nav', ['activeReport' => 'shop'])
+
     <!-- Report Summary Cards (4 Cards) -->
     <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <div class="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-xs">
