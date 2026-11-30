@@ -8,6 +8,7 @@ use App\Enums\Inventory\ProductGrade;
 use App\Enums\Warehouse\WarehouseCreditInventoryAction;
 use App\Enums\Warehouse\WarehouseCreditNoteStatus;
 use App\Enums\Warehouse\WarehouseCreditReason;
+use App\Models\JournalEntry;
 use App\Models\Product;
 use App\Models\User;
 use App\Models\Warehouse;
@@ -338,5 +339,105 @@ class WarehouseCreditNoteReportingExportTest extends TestCase
         $this->assertTrue($zip->open($sumBundle->getFile()->getPathname()) === true);
         $this->assertSame(3, $zip->numFiles);
         $zip->close();
+    }
+
+    public function test_warehouse_credit_notes_with_and_without_linked_journal_entries_render_correctly(): void
+    {
+        $this->actingAs($this->admin);
+
+        $day = '2026-11-15';
+
+        // 1. Note with linked JournalEntry
+        $journalEntry = JournalEntry::query()->create([
+            'reference' => 'JE-2026-TEST-001',
+            'entry_date' => $day,
+            'source_type' => WarehouseCreditNote::class,
+            'source_id' => 99999,
+            'source_event' => 'warehouse_credit_note',
+            'description' => 'Test journal entry',
+            'created_by' => $this->admin->id,
+        ]);
+
+        $noteWithJournal = $this->createWarehouseNote([
+            'credit_note_number' => 'WCN-WITH-JE',
+            'warehouse_id' => $this->wh1->id,
+            'business_date' => $day,
+            'status' => WarehouseCreditNoteStatus::Active,
+            'journal_entry_id' => $journalEntry->id,
+            'total_amount' => 500.00,
+        ]);
+        WarehouseCreditNoteItem::query()->create([
+            'warehouse_credit_note_id' => $noteWithJournal->id,
+            'product_id' => $this->productOnion->id,
+            'grade' => ProductGrade::GradeA,
+            'inventory_action' => WarehouseCreditInventoryAction::In,
+            'quantity' => 10,
+            'unit_cost' => 50.00,
+            'line_total' => 500.00,
+            'fifo_cost_total' => 0.00,
+        ]);
+
+        // 2. Note without journal entry (null journal_entry_id)
+        $noteWithoutJournal = $this->createWarehouseNote([
+            'credit_note_number' => 'WCN-WITHOUT-JE',
+            'warehouse_id' => $this->wh1->id,
+            'business_date' => $day,
+            'status' => WarehouseCreditNoteStatus::Active,
+            'journal_entry_id' => null,
+            'total_amount' => 300.00,
+        ]);
+        WarehouseCreditNoteItem::query()->create([
+            'warehouse_credit_note_id' => $noteWithoutJournal->id,
+            'product_id' => $this->productOnion->id,
+            'grade' => ProductGrade::GradeB,
+            'inventory_action' => WarehouseCreditInventoryAction::Out,
+            'quantity' => 6,
+            'unit_cost' => 50.00,
+            'line_total' => 0.00,
+            'fifo_cost_total' => 300.00,
+        ]);
+
+        $params = [
+            'from_date' => '2026-11-01',
+            'to_date' => '2026-11-30',
+        ];
+
+        // Detailed Report Web View
+        $response = $this->get(route('admin.cashbook.reports.warehouse.credit-notes', $params));
+        $response->assertOk();
+        $response->assertSee('WCN-WITH-JE');
+        $response->assertSee('JE-2026-TEST-001');
+        $response->assertSee('WCN-WITHOUT-JE');
+
+        // Detailed Report Service Data
+        $service = app(WarehouseCreditNoteReportService::class);
+        $detailed = $service->buildDetailedReport(array_merge($params, [
+            'period_label' => 'Custom',
+            'warehouse_id' => null,
+            'authorized_warehouse_ids' => null,
+            'reason' => null,
+            'inventory_action' => null,
+            'product_id' => null,
+            'grade' => null,
+            'status' => null,
+            'search' => null,
+            'warehouse_name' => 'All Warehouses',
+        ]));
+
+        $this->assertCount(2, $detailed['register_rows']);
+        $rowsByNumber = collect($detailed['register_rows'])->keyBy('credit_note_number');
+
+        $this->assertSame('JE-2026-TEST-001', $rowsByNumber['WCN-WITH-JE']['journal_entry_ref']);
+        $this->assertSame('—', $rowsByNumber['WCN-WITHOUT-JE']['journal_entry_ref']);
+
+        // Check exports with both notes
+        $csvRes = $this->get(route('admin.cashbook.reports.warehouse.credit-notes.export.detailed.csv', $params));
+        $csvRes->assertOk();
+        $csv = $csvRes->streamedContent();
+        $this->assertStringContainsString('JE-2026-TEST-001', $csv);
+        $this->assertStringContainsString('WCN-WITHOUT-JE', $csv);
+
+        $pdfRes = $this->get(route('admin.cashbook.reports.warehouse.credit-notes.export.detailed.pdf', $params));
+        $pdfRes->assertOk();
     }
 }

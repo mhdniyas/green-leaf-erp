@@ -341,7 +341,7 @@
                 </div>
                 @if($creditNote->journalEntry)
                     <div class="flex items-center gap-2">
-                        <span class="font-mono text-xs font-bold text-slate-600">{{ $creditNote->journalEntry->entry_number }}</span>
+                        <span class="font-mono text-xs font-bold text-slate-600">{{ $creditNote->journalEntry->reference }}</span>
                         @if($creditNote->journalEntry->is_balanced)
                             <span class="rounded bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800 uppercase">Balanced</span>
                         @else

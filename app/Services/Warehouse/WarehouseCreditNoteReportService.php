@@ -444,7 +444,7 @@ class WarehouseCreditNoteReportService
         $notesQuery = $this->baseActiveNotesQuery($filters)
             ->with([
                 'warehouse:id,code,name',
-                'journalEntry:id,entry_number',
+                'journalEntry:id,reference',
                 'finalizedBy:id,name',
                 'items' => function ($iq) use ($filters): void {
                     $this->applyItemFilters($iq, $filters);
@@ -475,7 +475,7 @@ class WarehouseCreditNoteReportService
             $whCode = (string) ($note->warehouse?->code ?? '—');
             $whName = (string) ($note->warehouse?->name ?? 'Unknown Warehouse');
             $reasonLabel = $this->resolveReasonLabel($note->reason);
-            $journalRef = $note->journalEntry?->entry_number ?? ($note->journal_entry_id ? "JE-{$note->journal_entry_id}" : '—');
+            $journalRef = $note->journalEntry?->reference ?? ($note->journal_entry_id ? "JE-{$note->journal_entry_id}" : '—');
             $finalizedBy = (string) ($note->finalizedBy?->name ?? 'System');
             $finalizedAt = $note->finalized_at?->format('d M Y, h:i A') ?? '—';
 
@@ -624,7 +624,7 @@ class WarehouseCreditNoteReportService
         return $this->baseActiveNotesQuery($filters)
             ->with([
                 'warehouse:id,code,name',
-                'journalEntry:id,entry_number',
+                'journalEntry:id,reference',
                 'finalizedBy:id,name',
                 'items' => fn ($iq) => $this->applyItemFilters($iq, $filters),
             ])
@@ -658,7 +658,7 @@ class WarehouseCreditNoteReportService
                     'inventory_action_label' => count($actions) === 1 ? (string) reset($actions) : implode(', ', $actions),
                     'reason' => $this->resolveReasonLabel($note->reason),
                     'remarks' => trim((string) ($note->remarks ?? '')),
-                    'journal_entry_ref' => $note->journalEntry?->entry_number ?? ($note->journal_entry_id ? "JE-{$note->journal_entry_id}" : '—'),
+                    'journal_entry_ref' => $note->journalEntry?->reference ?? ($note->journal_entry_id ? "JE-{$note->journal_entry_id}" : '—'),
                     'finalized_by' => (string) ($note->finalizedBy?->name ?? 'System'),
                     'finalized_at' => $note->finalized_at?->format('Y-m-d H:i:s') ?? '',
                     'stock_in_value' => $in,
