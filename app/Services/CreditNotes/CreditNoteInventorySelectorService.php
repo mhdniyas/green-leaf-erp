@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace App\Services\CreditNotes;
 
+use App\Enums\Inventory\BatchStatus;
 use App\Enums\Inventory\ProductGrade;
+use App\Enums\Inventory\StockMovementType;
 use App\Enums\Warehouse\WarehouseCreditInventoryAction;
 use App\Models\Category;
 use App\Models\Product;
@@ -15,12 +17,12 @@ use App\Models\Supplier;
 use App\Models\User;
 use App\Models\Warehouse;
 use App\Models\WarehouseCreditNote;
-use App\Services\Inventory\StockAvailabilityService;
 use App\Services\Pricing\ApprovedDailyPriceResolver;
 use App\Support\CashbookAccess;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
 class CreditNoteInventorySelectorService
@@ -48,7 +50,6 @@ class CreditNoteInventorySelectorService
     ];
 
     public function __construct(
-        private readonly StockAvailabilityService $stockAvailabilityService,
         private readonly ApprovedDailyPriceResolver $dailyPriceResolver,
     ) {}
 
@@ -144,7 +145,7 @@ class CreditNoteInventorySelectorService
 
         $stockMap = [];
         if ($showStock && $warehouseId !== null) {
-            $stockMap = $this->stockAvailabilityService->getWarehouseStockMap($warehouseId);
+            $stockMap = $this->computeWarehouseStockMap($warehouseId);
         }
 
         // If sorting by stock or filtering to in-stock only, we resolve stock across the filtered eligible set
@@ -777,5 +778,152 @@ class CreditNoteInventorySelectorService
         }
 
         return $lines;
+    }
+
+    /**
+     * Compute warehouse-wide stock availability per product and grade in bulk SQL queries (no N+1).
+     *
+     * @return array<int, array<string, float>>
+     */
+    private function computeWarehouseStockMap(int $warehouseId): array
+    {
+        $map = [];
+
+        $activeBatchIdsSub = DB::table('stock_batches')
+            ->where('warehouse_id', $warehouseId)
+            ->where('warehouse_receive_pending', false)
+            ->whereIn('status', [BatchStatus::Sorted->value, BatchStatus::Pending->value])
+            ->whereNull('deleted_at')
+            ->select('id');
+
+        $mvSub = DB::table('stock_movements')
+            ->whereIn('batch_id', $activeBatchIdsSub)
+            ->selectRaw(
+                'batch_id, '.
+                'SUM(CASE WHEN type = ? THEN quantity ELSE 0 END) as in_qty, '.
+                'SUM(CASE WHEN type = ? THEN quantity ELSE 0 END) as reversal_qty, '.
+                'SUM(CASE WHEN type = ? THEN quantity ELSE 0 END) as wastage_mv_qty, '.
+                'SUM(CASE WHEN type IN (?, ?, ?) THEN quantity ELSE 0 END) as write_off_qty',
+                [
+                    StockMovementType::In->value,
+                    StockMovementType::SaleReversal->value,
+                    StockMovementType::Wastage->value,
+                    StockMovementType::Out->value,
+                    StockMovementType::Sale->value,
+                    StockMovementType::Adjustment->value,
+                ]
+            )
+            ->groupBy('batch_id');
+
+        $sortedRows = DB::table('stock_batches as sb')
+            ->leftJoinSub($mvSub, 'sm', 'sm.batch_id', '=', 'sb.id')
+            ->where('sb.warehouse_id', $warehouseId)
+            ->where('sb.warehouse_receive_pending', false)
+            ->where('sb.status', BatchStatus::Sorted->value)
+            ->whereNull('sb.deleted_at')
+            ->select([
+                'sb.product_id',
+                'sb.purchase_grade',
+                'sb.total_kg',
+                DB::raw('COALESCE(sm.in_qty, 0) as in_qty'),
+                DB::raw('COALESCE(sm.reversal_qty, 0) as reversal_qty'),
+                DB::raw('(COALESCE(sm.write_off_qty, 0) + COALESCE(sm.wastage_mv_qty, 0)) as out_qty'),
+            ])
+            ->get();
+
+        foreach ($sortedRows as $row) {
+            $baseIn = (float) $row->in_qty > 0.0001
+                ? ((float) $row->in_qty + (float) $row->reversal_qty)
+                : ((float) $row->total_kg + (float) $row->reversal_qty);
+            $qty = max(0.0, $baseIn - (float) $row->out_qty);
+            if ($qty <= 0.0001) {
+                continue;
+            }
+            $pId = (int) $row->product_id;
+            $g = $this->resolveBatchGrade($row->purchase_grade);
+            $map[$pId][$g] = round(($map[$pId][$g] ?? 0.0) + $qty, 3);
+        }
+
+        $wastageSub = DB::table('wastage_entries')
+            ->whereIn('batch_id', $activeBatchIdsSub)
+            ->selectRaw('batch_id, SUM(quantity) as wasted_qty')
+            ->groupBy('batch_id');
+
+        $pendingRows = DB::table('stock_batches as sb')
+            ->leftJoinSub($mvSub, 'sm', 'sm.batch_id', '=', 'sb.id')
+            ->leftJoinSub($wastageSub, 'we', 'we.batch_id', '=', 'sb.id')
+            ->where('sb.warehouse_id', $warehouseId)
+            ->where('sb.warehouse_receive_pending', false)
+            ->where('sb.status', BatchStatus::Pending->value)
+            ->where('sb.total_kg', '>', 0.0001)
+            ->whereNull('sb.deleted_at')
+            ->select([
+                'sb.id',
+                'sb.product_id',
+                'sb.purchase_grade',
+                'sb.total_kg',
+                'sb.received_at',
+                DB::raw('COALESCE(sm.write_off_qty, 0) as write_off_qty'),
+                DB::raw('COALESCE(sm.wastage_mv_qty, 0) as wastage_mv_qty'),
+                DB::raw('COALESCE(sm.reversal_qty, 0) as reversal_qty'),
+                DB::raw('COALESCE(we.wasted_qty, 0) as wasted_qty'),
+            ])
+            ->get()
+            ->filter(function (object $row): bool {
+                $wasted = max((float) $row->wasted_qty, (float) $row->wastage_mv_qty);
+                $netWriteOff = max(0.0, (float) $row->write_off_qty - (float) $row->reversal_qty);
+
+                return ((float) $row->total_kg - $wasted - $netWriteOff) > 0.0001;
+            })
+            ->values();
+
+        if ($pendingRows->isNotEmpty()) {
+            $pendingProductIds = $pendingRows->pluck('product_id')->unique()->values()->all();
+            $pendingDates = $pendingRows->map(fn (object $b): string => substr((string) $b->received_at, 0, 10))->unique()->values()->all();
+
+            $allocatedByProductDate = DB::table('shop_order_items')
+                ->join('shop_orders', 'shop_orders.id', '=', 'shop_order_items.shop_order_id')
+                ->whereIn('shop_order_items.product_id', $pendingProductIds)
+                ->whereIn(DB::raw('DATE(shop_orders.business_date)'), $pendingDates)
+                ->where('shop_orders.state', 'approved')
+                ->where('shop_order_items.sorting_status', 'allocated')
+                ->selectRaw('shop_order_items.product_id, DATE(shop_orders.business_date) as business_date, SUM(shop_order_items.approved_qty) as approved_qty')
+                ->groupBy('shop_order_items.product_id', DB::raw('DATE(shop_orders.business_date)'))
+                ->get()
+                ->mapWithKeys(fn ($row): array => [$row->product_id.'|'.$row->business_date => (float) $row->approved_qty]);
+
+            $allocatedConsumed = [];
+            foreach ($pendingRows->sortBy('id') as $row) {
+                $wasted = max((float) $row->wasted_qty, (float) $row->wastage_mv_qty);
+                $netWriteOff = max(0.0, (float) $row->write_off_qty - (float) $row->reversal_qty);
+                $physicalQty = max(0.0, (float) $row->total_kg - $wasted - $netWriteOff);
+
+                $rDate = substr((string) $row->received_at, 0, 10);
+                $key = $row->product_id.'|'.$rDate;
+                $remainingAlloc = max(0.0, (float) ($allocatedByProductDate[$key] ?? 0.0) - (float) ($allocatedConsumed[$key] ?? 0.0));
+                $alloc = min($physicalQty, $remainingAlloc);
+                $allocatedConsumed[$key] = (float) ($allocatedConsumed[$key] ?? 0.0) + $alloc;
+
+                $transferable = max(0.0, $physicalQty - $alloc);
+                if ($transferable <= 0.0001) {
+                    continue;
+                }
+
+                $pId = (int) $row->product_id;
+                $g = $this->resolveBatchGrade($row->purchase_grade);
+                $map[$pId][$g] = round(($map[$pId][$g] ?? 0.0) + $transferable, 3);
+            }
+        }
+
+        return $map;
+    }
+
+    private function resolveBatchGrade(?string $purchaseGrade): string
+    {
+        if ($purchaseGrade === null || trim($purchaseGrade) === '') {
+            return ProductGrade::Unsorted->value;
+        }
+
+        return ProductGrade::tryResolve($purchaseGrade)?->value ?? trim($purchaseGrade);
     }
 }
