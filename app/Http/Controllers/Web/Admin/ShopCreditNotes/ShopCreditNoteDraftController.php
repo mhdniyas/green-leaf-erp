@@ -9,12 +9,14 @@ use App\Enums\Inventory\WastageReason;
 use App\Enums\ShopInvoice\ShopCreditNoteInventoryAction;
 use App\Enums\ShopInvoice\ShopCreditNoteReason;
 use App\Http\Controllers\Controller;
+use App\Http\Controllers\Web\Admin\CreditNoteInventorySelectorController;
 use App\Http\Requests\Web\Admin\ShopCreditNotes\SaveShopCreditNoteDraftRequest;
 use App\Models\Product;
 use App\Models\Shop;
 use App\Models\ShopCreditNote;
 use App\Models\ShopInvoiceItem;
 use App\Models\User;
+use App\Services\CreditNotes\CreditNoteInventorySelectorService;
 use App\Services\Pricing\ApprovedDailyPriceResolver;
 use App\Services\ShopInvoices\ShopCreditNoteEligibilityService;
 use App\Services\ShopInvoices\ShopCreditNoteService;
@@ -55,6 +57,11 @@ class ShopCreditNoteDraftController extends Controller
             'inventoryActions' => ShopCreditNoteInventoryAction::cases(),
             'wastageReasons' => WastageReason::cases(),
             'productGrades' => ProductGrade::cases(),
+            'selectorRestoredState' => CreditNoteInventorySelectorController::consumeRestoredState(
+                $request,
+                $user,
+                CreditNoteInventorySelectorService::MODULE_SHOP,
+            ),
         ]);
     }
 
@@ -140,6 +147,11 @@ class ShopCreditNoteDraftController extends Controller
             'inventoryActions' => ShopCreditNoteInventoryAction::cases(),
             'wastageReasons' => WastageReason::cases(),
             'productGrades' => ProductGrade::cases(),
+            'selectorRestoredState' => CreditNoteInventorySelectorController::consumeRestoredState(
+                $request,
+                $user,
+                CreditNoteInventorySelectorService::MODULE_SHOP,
+            ),
         ]);
     }
 

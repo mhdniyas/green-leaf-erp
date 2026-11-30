@@ -19,6 +19,7 @@ use App\Models\PurchaseInvoice;
 use App\Models\Supplier;
 use App\Models\User;
 use App\Models\Warehouse;
+use App\Services\CreditNotes\CreditNoteInventorySelectorService;
 use App\Services\Inventory\StockLedgerService;
 use App\Services\Purchasing\PurchaseCreditNoteService;
 use App\Services\Purchasing\PurchaserBusinessDayService;
@@ -491,7 +492,9 @@ class PurchaseCreditNoteController extends Controller
         })->values()->all();
 
         $products = $supplier->relatedProducts();
-        $products->loadMissing('orderUnits');
+        if ($products->isNotEmpty() && method_exists($products, 'loadMissing')) {
+            $products->loadMissing('orderUnits');
+        }
 
         $productCatalog = $products->map(function ($product): array {
             $baseUnit = trim((string) ($product->unit ?: 'kg'));
@@ -544,6 +547,13 @@ class PurchaseCreditNoteController extends Controller
         $wastageReasons = WastageReason::cases();
         $grades = ProductGrade::cases();
         $isV2Enabled = (bool) config('greenleaf.purchase_credit_notes_v2_enabled', false);
+        $selectorRestoredState = $request->user() instanceof User
+            ? CreditNoteInventorySelectorController::consumeRestoredState(
+                $request,
+                $request->user(),
+                CreditNoteInventorySelectorService::MODULE_PURCHASE,
+            )
+            : null;
 
         return view('admin.cashbook.finance.purchase.credit-notes.create', compact(
             'supplier',
@@ -562,6 +572,7 @@ class PurchaseCreditNoteController extends Controller
             'wastageReasons',
             'grades',
             'isV2Enabled',
+            'selectorRestoredState',
         ));
     }
 

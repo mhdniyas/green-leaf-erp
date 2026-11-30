@@ -21,6 +21,7 @@ use App\Models\User;
 use App\Models\Warehouse;
 use App\Models\WarehouseCreditNote;
 use App\Models\WarehouseCreditNoteItem;
+use App\Services\CreditNotes\CreditNoteInventorySelectorService;
 use App\Services\Inventory\StockLedgerService;
 use App\Services\Warehouse\WarehouseCreditNoteService;
 use App\Support\CashbookAccess;
@@ -152,6 +153,11 @@ class WarehouseCreditNoteController extends Controller
             'actions' => WarehouseCreditInventoryAction::cases(),
             'grades' => $this->supportedGrades(),
             'defaultDate' => today()->toDateString(),
+            'selectorRestoredState' => CreditNoteInventorySelectorController::consumeRestoredState(
+                $request,
+                $user,
+                CreditNoteInventorySelectorService::MODULE_WAREHOUSE,
+            ),
         ]);
     }
 
@@ -251,6 +257,11 @@ class WarehouseCreditNoteController extends Controller
             'actions' => WarehouseCreditInventoryAction::cases(),
             'grades' => $this->supportedGrades(),
             'defaultDate' => $creditNote->business_date?->toDateString() ?? today()->toDateString(),
+            'selectorRestoredState' => CreditNoteInventorySelectorController::consumeRestoredState(
+                $request,
+                $user,
+                CreditNoteInventorySelectorService::MODULE_WAREHOUSE,
+            ),
         ]);
     }
 

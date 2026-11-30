@@ -25,6 +25,7 @@
         : true;
     $initialNotes = old('notes', '');
     $initialSubmissionToken = old('submission_token', $submissionToken);
+    $initialVendorCreditNoteRef = old('vendor_credit_note_ref', '');
 
     $productById = collect($productCatalog)->keyBy('id');
     $oldItems = old('items');
@@ -64,6 +65,23 @@
             'purchased_qty' => null,
             'returnable_qty' => null,
         ]];
+    }
+
+    $restoredPcnState = is_array($selectorRestoredState['form_state'] ?? null) ? $selectorRestoredState['form_state'] : null;
+    if ($restoredPcnState !== null) {
+        $initialCreditDate = (string) ($restoredPcnState['credit_date'] ?? $initialCreditDate);
+        $initialVendorCreditNoteRef = (string) ($restoredPcnState['vendor_credit_note_ref'] ?? $initialVendorCreditNoteRef);
+        $initialReason = (string) ($restoredPcnState['reason'] ?? $initialReason);
+        $initialMoneyEffect = (string) ($restoredPcnState['money_effect'] ?? $initialMoneyEffect);
+        $initialInventoryAction = (string) ($restoredPcnState['inventory_action'] ?? $initialInventoryAction);
+        $initialInvoiceId = (string) ($restoredPcnState['purchase_invoice_id'] ?? $initialInvoiceId);
+        $initialWarehouseId = (string) ($restoredPcnState['warehouse_id'] ?? $initialWarehouseId);
+        $initialCompanyAccountId = (string) ($restoredPcnState['company_account_id'] ?? $initialCompanyAccountId);
+        $initialDeductStock = (bool) ($restoredPcnState['deduct_stock_for_damage'] ?? $initialDeductStock);
+        $initialNotes = (string) ($restoredPcnState['notes'] ?? $initialNotes);
+        if (is_array($restoredPcnState['items'] ?? null) && count($restoredPcnState['items']) > 0) {
+            $initialItems = $restoredPcnState['items'];
+        }
     }
 @endphp
 
@@ -415,11 +433,20 @@
                             <h2 class="text-xs font-black uppercase tracking-wider text-slate-700">2. Products &amp; Credit Amounts</h2>
                             <p class="text-[11px] text-slate-500">Vendor credit rate determines the credit note amount. FIFO warehouse cost is calculated automatically on posting for Stock OUT / Damage.</p>
                         </div>
-                        <button type="button" @click="addLineItem()"
-                                class="inline-flex h-8 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-700 hover:bg-slate-50">
-                            <i data-lucide="plus" class="h-3.5 w-3.5"></i>
-                            <span>Add Product</span>
-                        </button>
+                        <div class="flex flex-wrap items-center gap-2">
+                            <button type="button"
+                                    @click="openInventorySelector()"
+                                    :disabled="isOpeningInventorySelector"
+                                    class="inline-flex h-8 items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 text-xs font-bold text-emerald-700 hover:bg-emerald-100 disabled:opacity-50 disabled:cursor-not-allowed">
+                                <i data-lucide="boxes" class="h-3.5 w-3.5"></i>
+                                <span x-text="isOpeningInventorySelector ? 'Opening...' : '+ Add from Inventory'"></span>
+                            </button>
+                            <button type="button" @click="addLineItem()"
+                                    class="inline-flex h-8 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-700 hover:bg-slate-50">
+                                <i data-lucide="plus" class="h-3.5 w-3.5"></i>
+                                <span>Add Product</span>
+                            </button>
+                        </div>
                     </div>
 
                     <div x-show="isLoadingInvoiceItems" x-cloak class="bg-slate-50 px-5 py-3 text-xs font-semibold text-slate-500">
@@ -730,12 +757,13 @@
             isSubmitting: false,
             isLoadingInvoiceItems: false,
             isCheckingStock: false,
+            isOpeningInventorySelector: false,
             allowNegativeStock: {{ old('allow_negative_stock') ? 'true' : 'false' }},
             showNegativeStockModal: purchaseCreditNoteHasShortages,
             showPreviewModal: false,
             shortages: purchaseCreditNoteShortages,
             creditDate: @json((string) $initialCreditDate),
-            vendorCreditNoteRef: @json((string) old('vendor_credit_note_ref', '')),
+            vendorCreditNoteRef: @json((string) $initialVendorCreditNoteRef),
             isV2Enabled: {{ $isV2Enabled ? 'true' : 'false' }},
             reason: @json((string) $initialReason),
             moneyEffect: @json((string) $initialMoneyEffect),
@@ -785,6 +813,58 @@
                     if (it !== targetItem) it.productDropdownOpen = false;
                 });
                 targetItem.productDropdownOpen = true;
+            },
+
+            async openInventorySelector() {
+                if (this.isOpeningInventorySelector) {
+                    return;
+                }
+                this.isOpeningInventorySelector = true;
+                try {
+                    const res = await fetch('{{ route("admin.cashbook.credit-notes.inventory-selector.prepare") }}', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'X-CSRF-TOKEN': '{{ csrf_token() }}',
+                            'Accept': 'application/json'
+                        },
+                        body: JSON.stringify({
+                            module: 'purchase',
+                            return_url: window.location.pathname + window.location.search,
+                            context: {
+                                supplier_id: {{ (int) $supplier->id }},
+                                purchase_invoice_id: this.purchaseInvoiceId ? Number(this.purchaseInvoiceId) : null,
+                                warehouse_id: this.warehouseId ? Number(this.warehouseId) : null,
+                                inventory_action: this.inventoryAction,
+                                deduct_stock_for_damage: Boolean(this.deductStockForDamage)
+                            },
+                            form_state: {
+                                credit_date: this.creditDate,
+                                vendor_credit_note_ref: this.vendorCreditNoteRef,
+                                reason: this.reason,
+                                money_effect: this.moneyEffect,
+                                inventory_action: this.inventoryAction,
+                                purchase_invoice_id: this.purchaseInvoiceId,
+                                warehouse_id: this.warehouseId,
+                                company_account_id: this.companyAccountId,
+                                deduct_stock_for_damage: Boolean(this.deductStockForDamage),
+                                notes: this.notes,
+                                items: this.items
+                            },
+                            existing_product_ids: this.items.map(it => Number(it.product_id)).filter(n => n > 0)
+                        })
+                    });
+                    const data = await res.json();
+                    if (!res.ok || !data.redirect_url) {
+                        alert(data.message || 'Unable to open Inventory Selector.');
+                        return;
+                    }
+                    window.location.href = data.redirect_url;
+                } catch (e) {
+                    alert('Unable to open Inventory Selector. Please try again.');
+                } finally {
+                    this.isOpeningInventorySelector = false;
+                }
             },
 
             filteredProducts(search) {

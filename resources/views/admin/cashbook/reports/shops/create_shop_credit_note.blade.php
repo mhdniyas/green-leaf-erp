@@ -12,24 +12,14 @@
 @endsection
 
 @section('content')
-<div class="mx-auto max-w-[96rem] space-y-6"
-    x-data="shopCreditNoteEditor({
-        isEdit: {{ $isEdit ? 'true' : 'false' }},
-        draftId: {{ $isEdit ? $creditNote->id : 'null' }},
-        draftNumber: '{{ $isEdit ? $creditNote->credit_note_number : '' }}',
-        lockVersion: {{ $isEdit ? (int) $creditNote->lock_version : 1 }},
-        expectedUpdatedAt: '{{ $isEdit && $creditNote->updated_at ? $creditNote->updated_at->toISOString() : '' }}',
-        selectedShopId: {{ $selectedShopId ? (int) $selectedShopId : 'null' }},
-        defaultDate: '{{ $defaultDate }}',
-        canOverrideBusinessDate: {{ $canOverrideBusinessDate ? 'true' : 'false' }},
-        notes: '{{ $isEdit ? addslashes($creditNote->notes ?? '') : '' }}',
-        searchProductsUrl: '{{ route('admin.cashbook.reports.shops.credit-notes.drafts.search-products') }}',
-        dailyPriceUrl: '{{ route('admin.cashbook.reports.shops.credit-notes.drafts.daily-price') }}',
-        searchLinesUrl: '{{ route('admin.cashbook.reports.shops.credit-notes.drafts.search-lines') }}',
-        saveUrl: '{{ $isEdit ? route('admin.cashbook.reports.shops.credit-notes.drafts.update', $creditNote) : route('admin.cashbook.reports.shops.credit-notes.drafts.store') }}',
-        finalizeUrl: '{{ $isEdit ? route('admin.cashbook.reports.shops.credit-notes.drafts.finalize', $creditNote) : '' }}',
-        redirectIndexUrl: '{{ route('admin.cashbook.reports.shops.credit-notes') }}',
-        initialItems: @js($isEdit ? $creditNote->items->where('line_type.value', 'product_adjustment')->values()->map(function ($it) {
+@php
+    $restoredShopState = is_array($selectorRestoredState['form_state'] ?? null) ? $selectorRestoredState['form_state'] : null;
+    $resolvedShopId = $restoredShopState['shop_id'] ?? $selectedShopId;
+    $resolvedDefaultDate = $restoredShopState['credit_note_date'] ?? $defaultDate;
+    $resolvedNotes = $restoredShopState['notes'] ?? ($isEdit ? ($creditNote->notes ?? '') : '');
+    $resolvedInitialItems = is_array($restoredShopState['lines'] ?? null)
+        ? $restoredShopState['lines']
+        : ($isEdit ? $creditNote->items->where('line_type.value', 'product_adjustment')->values()->map(function ($it) {
             return [
                 'source_shop_invoice_id' => $it->source_shop_invoice_id,
                 'shop_invoice_item_id' => $it->shop_invoice_item_id,
@@ -59,14 +49,37 @@
                 'damage_reason' => str_contains((string) $it->notes, 'damage_reason:') ? trim(explode('damage_reason:', (string) $it->notes)[1] ?? 'transit_damage') : 'transit_damage',
                 'notes' => preg_replace('/damage_reason:\s*[a-z_]+/i', '', (string) ($it->notes ?? '')),
             ];
-        }) : []),
-        initialDiscounts: @js($isEdit ? $creditNote->items->where('line_type.value', 'commercial_discount')->values()->map(function ($disc) {
+        })->all() : []);
+    $resolvedInitialDiscounts = is_array($restoredShopState['discounts'] ?? null)
+        ? $restoredShopState['discounts']
+        : ($isEdit ? $creditNote->items->where('line_type.value', 'commercial_discount')->values()->map(function ($disc) {
             return [
                 'line_credit_amount' => (float) $disc->line_credit_amount,
                 'notes' => $disc->notes ?: 'Commercial Discount',
                 'source_shop_invoice_id' => $disc->source_shop_invoice_id,
             ];
-        }) : [])
+        })->all() : []);
+@endphp
+<div class="mx-auto max-w-[96rem] space-y-6"
+    x-data="shopCreditNoteEditor({
+        isEdit: {{ $isEdit ? 'true' : 'false' }},
+        draftId: {{ $isEdit ? $creditNote->id : 'null' }},
+        draftNumber: '{{ $isEdit ? $creditNote->credit_note_number : '' }}',
+        lockVersion: {{ $isEdit ? (int) $creditNote->lock_version : 1 }},
+        expectedUpdatedAt: '{{ $isEdit && $creditNote->updated_at ? $creditNote->updated_at->toISOString() : '' }}',
+        selectedShopId: {{ $resolvedShopId ? (int) $resolvedShopId : 'null' }},
+        defaultDate: '{{ $resolvedDefaultDate }}',
+        canOverrideBusinessDate: {{ $canOverrideBusinessDate ? 'true' : 'false' }},
+        notes: @js((string) $resolvedNotes),
+        searchProductsUrl: '{{ route('admin.cashbook.reports.shops.credit-notes.drafts.search-products') }}',
+        dailyPriceUrl: '{{ route('admin.cashbook.reports.shops.credit-notes.drafts.daily-price') }}',
+        searchLinesUrl: '{{ route('admin.cashbook.reports.shops.credit-notes.drafts.search-lines') }}',
+        inventorySelectorPrepareUrl: '{{ route('admin.cashbook.credit-notes.inventory-selector.prepare') }}',
+        saveUrl: '{{ $isEdit ? route('admin.cashbook.reports.shops.credit-notes.drafts.update', $creditNote) : route('admin.cashbook.reports.shops.credit-notes.drafts.store') }}',
+        finalizeUrl: '{{ $isEdit ? route('admin.cashbook.reports.shops.credit-notes.drafts.finalize', $creditNote) : '' }}',
+        redirectIndexUrl: '{{ route('admin.cashbook.reports.shops.credit-notes') }}',
+        initialItems: @js($resolvedInitialItems),
+        initialDiscounts: @js($resolvedInitialDiscounts)
     })">
 
     <!-- Top Navigation & Breadcrumbs -->
@@ -246,9 +259,18 @@
         <!-- Product Search & Selection Box -->
         <div class="bg-slate-50/70 p-4 rounded-2xl border border-slate-100 space-y-4">
             <div class="relative">
-                <label class="block text-xs font-bold text-slate-700 mb-1.5">
-                    Search Catalog Product <span class="text-rose-500">*</span>
-                </label>
+                <div class="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                    <label class="block text-xs font-bold text-slate-700">
+                        Search Catalog Product <span class="text-rose-500">*</span>
+                    </label>
+                    <button type="button"
+                            @click="openInventorySelector()"
+                            :disabled="!shopId || isOpeningInventorySelector"
+                            class="inline-flex h-8 items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 text-xs font-bold text-emerald-700 hover:bg-emerald-100 transition disabled:opacity-50 disabled:cursor-not-allowed">
+                        <i data-lucide="boxes" class="h-3.5 w-3.5"></i>
+                        <span x-text="isOpeningInventorySelector ? 'Opening...' : '+ Add from Inventory'"></span>
+                    </button>
+                </div>
                 <div class="relative">
                     <input type="text" x-model="productSearchQuery" @input.debounce.250ms="searchProducts()"
                         placeholder="Type product name or SKU (e.g. Onion, Tomato)..."
@@ -867,9 +889,11 @@
             searchProductsUrl: config.searchProductsUrl,
             dailyPriceUrl: config.dailyPriceUrl,
             searchLinesUrl: config.searchLinesUrl,
+            inventorySelectorPrepareUrl: config.inventorySelectorPrepareUrl,
             saveUrl: config.saveUrl,
             finalizeUrl: config.finalizeUrl || '',
             redirectIndexUrl: config.redirectIndexUrl,
+            isOpeningInventorySelector: false,
 
             lines: config.initialItems || [],
             discounts: config.initialDiscounts || [],
@@ -934,6 +958,50 @@
                 this.searchResults = [];
                 this.searchError = '';
                 this.searchCompleted = false;
+            },
+
+            async openInventorySelector() {
+                if (!this.shopId || this.isOpeningInventorySelector) {
+                    return;
+                }
+                this.isOpeningInventorySelector = true;
+                try {
+                    const res = await fetch(this.inventorySelectorPrepareUrl, {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'X-CSRF-TOKEN': '{{ csrf_token() }}',
+                            'Accept': 'application/json'
+                        },
+                        body: JSON.stringify({
+                            module: 'shop',
+                            return_url: window.location.pathname + window.location.search,
+                            context: {
+                                shop_id: Number(this.shopId),
+                                credit_note_id: this.draftId ? Number(this.draftId) : null,
+                                credit_note_date: this.creditNoteDate || null
+                            },
+                            form_state: {
+                                shop_id: this.shopId,
+                                credit_note_date: this.creditNoteDate,
+                                notes: this.notes,
+                                lines: this.lines,
+                                discounts: this.discounts
+                            },
+                            existing_product_ids: this.lines.map(l => Number(l.product_id)).filter(n => n > 0)
+                        })
+                    });
+                    const data = await res.json();
+                    if (!res.ok || !data.redirect_url) {
+                        alert(data.message || 'Unable to open Inventory Selector.');
+                        return;
+                    }
+                    window.location.href = data.redirect_url;
+                } catch (e) {
+                    alert('Unable to open Inventory Selector. Please try again.');
+                } finally {
+                    this.isOpeningInventorySelector = false;
+                }
             },
 
             onDateChange() {

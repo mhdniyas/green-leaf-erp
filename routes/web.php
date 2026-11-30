@@ -23,6 +23,7 @@ use App\Http\Controllers\Web\Admin\CashbookSettlementController;
 use App\Http\Controllers\Web\Admin\CashbookUserAccessController;
 use App\Http\Controllers\Web\Admin\CashbookVendorController;
 use App\Http\Controllers\Web\Admin\CompanySettingsController;
+use App\Http\Controllers\Web\Admin\CreditNoteInventorySelectorController;
 use App\Http\Controllers\Web\Admin\DailyProgressController;
 use App\Http\Controllers\Web\Admin\DatabaseBackupController;
 use App\Http\Controllers\Web\Admin\DeliveryReviewController;
@@ -1343,6 +1344,15 @@ Route::middleware('auth')->group(function () {
                 Route::get('search-vendors', [PurchaseCreditNoteController::class, 'searchVendors'])->name('search-vendors')->middleware('can:cashbook.reconciliation.view');
                 Route::get('search-purchasers', [PurchaseCreditNoteController::class, 'searchPurchasers'])->name('search-purchasers')->middleware('can:cashbook.reconciliation.view');
                 Route::get('vendor-summary', [PurchaseCreditNoteController::class, 'vendorSummary'])->name('vendor-summary')->middleware('can:cashbook.reconciliation.view');
+            });
+
+            // ── Shared Credit Note Inventory Selector ─────────────────────────
+            Route::prefix('credit-notes/inventory-selector')->name('credit-notes.inventory-selector.')->group(function () {
+                Route::post('prepare', [CreditNoteInventorySelectorController::class, 'prepare'])->name('prepare');
+                Route::get('{token}', [CreditNoteInventorySelectorController::class, 'show'])->name('show');
+                Route::get('{token}/products', [CreditNoteInventorySelectorController::class, 'products'])->name('products');
+                Route::post('{token}/commit', [CreditNoteInventorySelectorController::class, 'commit'])->name('commit');
+                Route::post('{token}/cancel', [CreditNoteInventorySelectorController::class, 'cancel'])->name('cancel');
             });
 
             // ── Purchase Credit Note Report & Exports ─────────────────────────

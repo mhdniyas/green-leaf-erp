@@ -134,6 +134,19 @@
     $selectedReason = old('reason', $isEdit && $creditNote ? $creditNote->reason->value : 'shortage');
     $selectedBusinessDate = old('business_date', $defaultDate);
     $selectedRemarks = old('remarks', $isEdit && $creditNote ? ($creditNote->remarks ?? '') : '');
+
+    $restoredWcnState = is_array($selectorRestoredState['form_state'] ?? null) ? $selectorRestoredState['form_state'] : null;
+    if ($restoredWcnState !== null) {
+        $selectedWarehouseId = $restoredWcnState['warehouse_id'] ?? $selectedWarehouseId;
+        $defaultDirection = (string) ($restoredWcnState['movement_direction'] ?? $defaultDirection);
+        $isMixedDraft = (bool) ($restoredWcnState['is_mixed_draft'] ?? $isMixedDraft);
+        $selectedReason = (string) ($restoredWcnState['reason'] ?? $selectedReason);
+        $selectedBusinessDate = (string) ($restoredWcnState['business_date'] ?? $selectedBusinessDate);
+        $selectedRemarks = (string) ($restoredWcnState['remarks'] ?? $selectedRemarks);
+        if (is_array($restoredWcnState['rows'] ?? null) && count($restoredWcnState['rows']) > 0) {
+            $initialRows = $restoredWcnState['rows'];
+        }
+    }
 @endphp
 
 <div class="mx-auto max-w-[96rem] space-y-6"
@@ -142,8 +155,10 @@
          movementDirection: '{{ $defaultDirection }}',
          isMixedDraft: {{ $isMixedDraft ? 'true' : 'false' }},
          reason: '{{ $selectedReason }}',
+         creditNoteUuid: '{{ $isEdit && $creditNote ? $creditNote->public_uuid : '' }}',
          searchUrl: '{{ route('admin.cashbook.warehouse-credit-notes.search-products') }}',
          stockUrl: '{{ route('admin.cashbook.warehouse-credit-notes.stock-availability') }}',
+         inventorySelectorPrepareUrl: '{{ route('admin.cashbook.credit-notes.inventory-selector.prepare') }}',
          rows: @js($initialRows)
      })"
      x-init="init()">
@@ -311,11 +326,20 @@
                           class="rounded-full px-2.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wider"
                           x-text="actionBadgeLabel(resolvedAction())"></span>
                 </div>
-                <button type="button" @click="addRow()"
-                        class="inline-flex h-9 items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 text-xs font-bold text-emerald-700 hover:bg-emerald-100">
-                    <i data-lucide="plus" class="h-3.5 w-3.5"></i>
-                    <span>Add Product Row</span>
-                </button>
+                <div class="flex flex-wrap items-center gap-2">
+                    <button type="button"
+                            @click="openInventorySelector()"
+                            :disabled="!warehouseId || isOpeningInventorySelector"
+                            class="inline-flex h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50 disabled:cursor-not-allowed">
+                        <i data-lucide="boxes" class="h-3.5 w-3.5 text-emerald-600"></i>
+                        <span x-text="isOpeningInventorySelector ? 'Opening...' : '+ Add from Inventory'"></span>
+                    </button>
+                    <button type="button" @click="addRow()"
+                            class="inline-flex h-9 items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 text-xs font-bold text-emerald-700 hover:bg-emerald-100">
+                        <i data-lucide="plus" class="h-3.5 w-3.5"></i>
+                        <span>Add Product Row</span>
+                    </button>
+                </div>
             </div>
 
             <div class="space-y-3">
@@ -506,6 +530,9 @@ function warehouseCreditNoteForm(config) {
         reason: config.reason || 'shortage',
         searchUrl: config.searchUrl,
         stockUrl: config.stockUrl,
+        inventorySelectorPrepareUrl: config.inventorySelectorPrepareUrl,
+        creditNoteUuid: config.creditNoteUuid || '',
+        isOpeningInventorySelector: false,
         rows: config.rows || [],
         saveAction: 'draft',
         isSubmitting: false,
@@ -603,6 +630,57 @@ function warehouseCreditNoteForm(config) {
                     this.fetchRowStock(index);
                 }
             });
+        },
+
+        async openInventorySelector() {
+            if (!this.warehouseId || this.isOpeningInventorySelector) {
+                return;
+            }
+            this.isOpeningInventorySelector = true;
+            try {
+                const formEl = document.getElementById('wcn-form');
+                const businessDate = formEl?.querySelector('input[name="business_date"]')?.value || '';
+                const remarks = formEl?.querySelector('input[name="remarks"]')?.value || '';
+
+                const res = await fetch(this.inventorySelectorPrepareUrl, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-CSRF-TOKEN': '{{ csrf_token() }}',
+                        'Accept': 'application/json'
+                    },
+                    body: JSON.stringify({
+                        module: 'warehouse',
+                        return_url: window.location.pathname + window.location.search,
+                        context: {
+                            warehouse_id: Number(this.warehouseId),
+                            movement_direction: this.movementDirection,
+                            reason: this.reason,
+                            credit_note_uuid: this.creditNoteUuid || null
+                        },
+                        form_state: {
+                            warehouse_id: this.warehouseId,
+                            movement_direction: this.movementDirection,
+                            is_mixed_draft: this.isMixedDraft,
+                            reason: this.reason,
+                            business_date: businessDate,
+                            remarks: remarks,
+                            rows: this.rows
+                        },
+                        existing_product_ids: this.rows.map(r => Number(r.product_id)).filter(n => n > 0)
+                    })
+                });
+                const data = await res.json();
+                if (!res.ok || !data.redirect_url) {
+                    alert(data.message || 'Unable to open Inventory Selector.');
+                    return;
+                }
+                window.location.href = data.redirect_url;
+            } catch (e) {
+                alert('Unable to open Inventory Selector. Please try again.');
+            } finally {
+                this.isOpeningInventorySelector = false;
+            }
         },
 
         addRow() {
