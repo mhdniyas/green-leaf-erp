@@ -45,6 +45,7 @@ class CreditNoteInventorySelectorService
         'name',
         'unit',
         'category',
+        'warehouse',
         'stock',
     ];
 
@@ -119,6 +120,7 @@ class CreditNoteInventorySelectorService
 
         $baseQuery = $this->eligibleProductsQuery($module, $context)
             ->leftJoin('categories', 'categories.id', '=', 'products.category_id')
+            ->leftJoin('warehouses as default_wh', 'default_wh.id', '=', 'products.default_warehouse_id')
             ->select([
                 'products.id',
                 'products.public_uuid',
@@ -126,7 +128,9 @@ class CreditNoteInventorySelectorService
                 'products.sku',
                 'products.unit',
                 'products.category_id',
+                'products.default_warehouse_id',
                 'categories.name as category_name',
+                'default_wh.name as default_warehouse_name',
             ])
             ->when($search !== '', function (Builder $q) use ($search): void {
                 $q->where(function (Builder $sub) use ($search): void {
@@ -147,10 +151,9 @@ class CreditNoteInventorySelectorService
         if ($showStock && ($sortBy === 'stock' || $stockFilter === 'in_stock')) {
             $allRows = (clone $baseQuery)->get();
             $allIds = $allRows->pluck('id')->map(fn ($id): int => (int) $id)->all();
-            $stockResult = $warehouseId !== null
-                ? $this->resolveWarehouseStockForProducts($warehouseId, $allIds)
-                : ['map' => [], 'failed' => false];
+            $stockResult = $this->resolveAllWarehousesStockForProducts($allIds);
             $stockMap = $stockResult['map'];
+            $warehouseStocksMap = $stockResult['by_warehouse'];
             $stockFailed = $stockResult['failed'];
 
             $enriched = $allRows->map(function (Product $product) use ($stockMap): array {
@@ -189,16 +192,18 @@ class CreditNoteInventorySelectorService
             $pageProductIds = $slice->map(fn (array $r): int => (int) $r['model']->id)->all();
             $unitsByProduct = $this->loadUnitsForProducts($pageProductIds);
 
-            $items = $slice->map(function (array $row) use ($unitsByProduct, $showStock, $stockFailed): array {
+            $items = $slice->map(function (array $row) use ($unitsByProduct, $showStock, $stockFailed, $warehouseStocksMap): array {
                 /** @var Product $product */
                 $product = $row['model'];
+                $pId = (int) $product->id;
 
                 return $this->serializeProductRow(
                     product: $product,
-                    units: $unitsByProduct[(int) $product->id] ?? $this->defaultUnitsForProduct($product),
+                    units: $unitsByProduct[$pId] ?? $this->defaultUnitsForProduct($product),
                     showStock: $showStock,
                     availableStock: $stockFailed ? null : $row['stock'],
                     gradeStock: $stockFailed ? [] : $row['grade_stock'],
+                    warehouseStocks: $stockFailed ? [] : ($warehouseStocksMap[$pId] ?? []),
                     stockLookupFailed: $stockFailed,
                 );
             })->all();
@@ -220,7 +225,7 @@ class CreditNoteInventorySelectorService
             ];
         }
 
-        // Standard SQL-paginated path (fastest for default SKU sort, name, unit, category)
+        // Standard SQL-paginated path (fastest for default SKU sort, name, unit, category, warehouse)
         $this->applySqlSorting($baseQuery, $sortBy, $sortDir);
 
         $paginator = $baseQuery->paginate($perPage, ['*'], 'page', $page);
@@ -230,23 +235,27 @@ class CreditNoteInventorySelectorService
 
         $stockFailed = false;
         $stockMap = [];
-        if ($showStock && $warehouseId !== null && ! empty($pageProductIds)) {
-            $stockResult = $this->resolveWarehouseStockForProducts($warehouseId, $pageProductIds);
+        $warehouseStocksMap = [];
+        if ($showStock && ! empty($pageProductIds)) {
+            $stockResult = $this->resolveAllWarehousesStockForProducts($pageProductIds);
             $stockMap = $stockResult['map'];
+            $warehouseStocksMap = $stockResult['by_warehouse'];
             $stockFailed = $stockResult['failed'];
         }
 
-        $items = $pageModels->map(function (Product $product) use ($unitsByProduct, $showStock, $stockMap, $stockFailed): array {
+        $items = $pageModels->map(function (Product $product) use ($unitsByProduct, $showStock, $stockMap, $warehouseStocksMap, $stockFailed): array {
+            $pId = (int) $product->id;
             $stock = ($showStock && ! $stockFailed)
-                ? $this->computeProductWarehouseStock($stockMap[(int) $product->id] ?? [])
+                ? $this->computeProductWarehouseStock($stockMap[$pId] ?? [])
                 : ['total' => null, 'grades' => []];
 
             return $this->serializeProductRow(
                 product: $product,
-                units: $unitsByProduct[(int) $product->id] ?? $this->defaultUnitsForProduct($product),
+                units: $unitsByProduct[$pId] ?? $this->defaultUnitsForProduct($product),
                 showStock: $showStock,
                 availableStock: $stock['total'],
                 gradeStock: $stock['grades'],
+                warehouseStocks: ($showStock && ! $stockFailed) ? ($warehouseStocksMap[$pId] ?? []) : [],
                 stockLookupFailed: $stockFailed,
             );
         })->values()->all();
@@ -561,6 +570,7 @@ class CreditNoteInventorySelectorService
             'name' => $query->orderBy('products.name', $dir)->orderBy('products.id', $dir),
             'unit' => $query->orderBy('products.unit', $dir)->orderBy('products.id', $dir),
             'category' => $query->orderBy('categories.name', $dir)->orderBy('products.id', $dir),
+            'warehouse' => $query->orderBy('default_wh.name', $dir)->orderBy('products.id', $dir),
             default => $query->orderBy('products.id', $dir),
         };
     }
@@ -584,6 +594,7 @@ class CreditNoteInventorySelectorService
                 'name' => strnatcasecmp((string) $pa->name, (string) $pb->name),
                 'unit' => strnatcasecmp((string) $pa->unit, (string) $pb->unit),
                 'category' => strnatcasecmp((string) ($pa->category_name ?? ''), (string) ($pb->category_name ?? '')),
+                'warehouse' => strnatcasecmp((string) ($pa->default_warehouse_name ?? ''), (string) ($pb->default_warehouse_name ?? '')),
                 default => 0,
             };
 
@@ -680,6 +691,7 @@ class CreditNoteInventorySelectorService
         bool $showStock,
         ?float $availableStock,
         array $gradeStock,
+        array $warehouseStocks = [],
         bool $stockLookupFailed = false,
     ): array {
         $stockStatus = 'na';
@@ -700,6 +712,9 @@ class CreditNoteInventorySelectorService
             'unit' => (string) ($product->unit ?: 'kg'),
             'category_id' => $product->category_id ? (int) $product->category_id : null,
             'category_name' => (string) ($product->category_name ?? 'Uncategorized'),
+            'warehouse_id' => $product->default_warehouse_id ? (int) $product->default_warehouse_id : null,
+            'warehouse_name' => (string) ($product->default_warehouse_name ?? '—'),
+            'warehouse_stocks' => $warehouseStocks,
             'units' => $units,
             'show_stock' => $showStock,
             'available_stock' => $availableStock,
@@ -853,6 +868,69 @@ class CreditNoteInventorySelectorService
         }
 
         return $lines;
+    }
+
+    /**
+     * Resolve stock availability across all active warehouses (without single-warehouse filtering).
+     *
+     * @param  list<int>  $productIds
+     * @return array{
+     *     map: array<int, array<string, float>>,
+     *     by_warehouse: array<int, list<array{warehouse_id: int, warehouse_name: string, stock: float}>>,
+     *     failed: bool
+     * }
+     */
+    private function resolveAllWarehousesStockForProducts(array $productIds): array
+    {
+        if (empty($productIds)) {
+            return ['map' => [], 'by_warehouse' => [], 'failed' => false];
+        }
+
+        try {
+            $warehouses = Warehouse::query()
+                ->where('is_active', true)
+                ->orderBy('id')
+                ->get(['id', 'name']);
+
+            $map = [];
+            $byWarehouse = [];
+
+            foreach ($warehouses as $wh) {
+                $whId = (int) $wh->id;
+                $breakdowns = $this->stockLedgerService->availableLoadoutStockBreakdownsForProducts($productIds, $whId);
+
+                foreach ($breakdowns as $pId => $grades) {
+                    $pId = (int) $pId;
+                    $gA = round((float) ($grades['A']['grade_stock'] ?? 0.0), 3);
+                    $gB = round((float) ($grades['B']['grade_stock'] ?? 0.0), 3);
+                    $gC = round((float) ($grades['C']['grade_stock'] ?? 0.0), 3);
+                    $gU = round((float) ($grades['U']['grade_stock'] ?? 0.0), 3);
+
+                    $map[$pId]['A'] = round(($map[$pId]['A'] ?? 0.0) + $gA, 3);
+                    $map[$pId]['B'] = round(($map[$pId]['B'] ?? 0.0) + $gB, 3);
+                    $map[$pId]['C'] = round(($map[$pId]['C'] ?? 0.0) + $gC, 3);
+                    $map[$pId]['U'] = round(($map[$pId]['U'] ?? 0.0) + $gU, 3);
+
+                    $whTotal = round($gA + $gB + $gC + $gU, 3);
+                    if ($whTotal > 0.0001) {
+                        $byWarehouse[$pId][] = [
+                            'warehouse_id' => $whId,
+                            'warehouse_name' => (string) $wh->name,
+                            'stock' => $whTotal,
+                        ];
+                    }
+                }
+            }
+
+            return ['map' => $map, 'by_warehouse' => $byWarehouse, 'failed' => false];
+        } catch (\Throwable $e) {
+            Log::warning('CreditNoteInventorySelector: failed to resolve all-warehouse stock', [
+                'product_count' => count($productIds),
+                'error' => $e->getMessage(),
+            ]);
+
+            return ['map' => [], 'by_warehouse' => [], 'failed' => true];
+        }
     }
 
     /**

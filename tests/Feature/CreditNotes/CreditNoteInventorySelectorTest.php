@@ -324,18 +324,20 @@ class CreditNoteInventorySelectorTest extends TestCase
 
         $items = collect($allRes->json('items'))->keyBy('id');
         $this->assertEquals(25.0, (float) $items[$inStock->id]['available_stock']);
-        // Must NOT leak Warehouse B's 99kg!
-        $this->assertEquals(0.0, (float) $items[$zeroStock->id]['available_stock']);
+        $this->assertSame($this->warehouseA->name, $items[$inStock->id]['warehouse_stocks'][0]['warehouse_name']);
 
-        // In-stock filter only returns Carrot
+        // Unfiltered across warehouses: shows Warehouse B's 99kg with its warehouse attribution
+        $this->assertEquals(99.0, (float) $items[$zeroStock->id]['available_stock']);
+        $this->assertSame($this->warehouseB->name, $items[$zeroStock->id]['warehouse_stocks'][0]['warehouse_name']);
+
+        // In-stock filter returns both in-stock products across warehouses
         $inStockRes = $this->actingAs($this->admin)->getJson(
             route('admin.cashbook.credit-notes.inventory-selector.products', [
                 'token' => $token,
                 'stock_filter' => 'in_stock',
             ])
         )->assertOk();
-        $this->assertCount(1, $inStockRes->json('items'));
-        $this->assertSame($inStock->id, $inStockRes->json('items.0.id'));
+        $this->assertCount(2, $inStockRes->json('items'));
 
         // Zero stock movements created during selection
         $this->assertSame(2, StockMovement::count());

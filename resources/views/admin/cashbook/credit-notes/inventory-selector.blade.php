@@ -211,13 +211,19 @@
                                 <span class="text-[10px]" x-text="sortIndicator('unit')"></span>
                             </button>
                         </th>
-                        <th class="w-44 px-3 py-2.5">
+                        <th class="w-40 px-3 py-2.5">
                             <button type="button" @click="toggleSort('category')" class="inline-flex items-center gap-1 hover:text-slate-900">
                                 <span>Category</span>
                                 <span class="text-[10px]" x-text="sortIndicator('category')"></span>
                             </button>
                         </th>
-                        <th class="w-40 px-3 py-2.5 text-right" x-show="showStock" x-cloak>
+                        <th class="w-44 px-3 py-2.5">
+                            <button type="button" @click="toggleSort('warehouse')" class="inline-flex items-center gap-1 hover:text-slate-900">
+                                <span>Warehouse</span>
+                                <span class="text-[10px]" x-text="sortIndicator('warehouse')"></span>
+                            </button>
+                        </th>
+                        <th class="w-44 px-3 py-2.5 text-right" x-show="showStock" x-cloak>
                             <button type="button" @click="toggleSort('stock')" class="inline-flex items-center gap-1 hover:text-slate-900">
                                 <span>Available Stock</span>
                                 <span class="text-[10px]" x-text="sortIndicator('stock')"></span>
@@ -230,7 +236,7 @@
                     {{-- Loading State --}}
                     <template x-if="isLoading">
                         <tr>
-                            <td :colspan="showStock ? 7 : 6" class="px-4 py-10 text-center text-xs font-semibold text-slate-500">
+                            <td :colspan="showStock ? 8 : 7" class="px-4 py-10 text-center text-xs font-semibold text-slate-500">
                                 <i data-lucide="loader-2" class="mr-1.5 inline h-4 w-4 animate-spin text-emerald-600"></i>
                                 Loading inventory products...
                             </td>
@@ -240,7 +246,7 @@
                     {{-- Empty State --}}
                     <template x-if="!isLoading && items.length === 0">
                         <tr>
-                            <td :colspan="showStock ? 7 : 6" class="px-4 py-10 text-center text-xs text-slate-500">
+                            <td :colspan="showStock ? 8 : 7" class="px-4 py-10 text-center text-xs text-slate-500">
                                 <p class="font-bold text-slate-700">No matching products found.</p>
                                 <p class="mt-1 text-[11px] text-slate-400">Try clearing your search or category filter.</p>
                             </td>
@@ -275,6 +281,10 @@
                                       x-text="item.unit"></span>
                             </td>
                             <td class="px-3 py-2 text-slate-600" x-text="item.category_name"></td>
+                            <td class="px-3 py-2">
+                                <span class="inline-flex rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-semibold text-slate-700"
+                                      x-text="item.warehouse_name || '—'"></span>
+                            </td>
                             <td class="px-3 py-2 text-right font-mono" x-show="showStock" x-cloak>
                                 <template x-if="item.stock_status === 'error' || item.available_stock === null">
                                     <span class="inline-flex items-center gap-1 rounded-md bg-amber-50 px-2 py-0.5 text-[11px] font-bold text-amber-800 border border-amber-200">
@@ -289,6 +299,9 @@
                                         <div class="text-[10px] font-normal text-slate-500"
                                              x-show="formatGradeBreakdown(item.grade_stock) !== ''"
                                              x-text="formatGradeBreakdown(item.grade_stock)"></div>
+                                        <div class="text-[10px] font-sans font-semibold text-emerald-700"
+                                             x-show="(item.warehouse_stocks || []).length > 0"
+                                             x-text="formatWarehouseStocks(item.warehouse_stocks, item.unit)"></div>
                                     </div>
                                 </template>
                             </td>
@@ -484,6 +497,7 @@
                     name: 'Product Name',
                     unit: 'Unit',
                     category: 'Category',
+                    warehouse: 'Warehouse',
                     stock: 'Available Stock',
                 };
                 return `${labels[this.sortBy] || 'Product Code'} (${this.sortDir.toUpperCase()})`;
@@ -649,6 +663,13 @@
                     }
                 });
                 return parts.join(' · ');
+            },
+
+            formatWarehouseStocks(warehouseStocks, unit) {
+                if (!Array.isArray(warehouseStocks) || warehouseStocks.length === 0) return '';
+                return warehouseStocks
+                    .map(ws => `${ws.warehouse_name}: ${parseFloat(ws.stock || 0).toLocaleString('en-IN', { maximumFractionDigits: 3 })} ${unit || 'kg'}`)
+                    .join(' | ');
             },
 
             totalLabel() {
