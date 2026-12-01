@@ -1,3 +1,16 @@
+<div class="mb-3 flex items-center justify-between text-xs font-bold text-slate-500">
+    <span>
+        @if($stock->total() > 0)
+            Showing {{ $stock->firstItem() }}–{{ $stock->lastItem() }} of <strong class="text-slate-900">{{ $stock->total() }}</strong> {{ \Illuminate\Support\Str::plural('product', $stock->total()) }}
+        @else
+            Showing <strong class="text-slate-900">0</strong> products
+        @endif
+    </span>
+    <span class="text-[11px] font-semibold text-slate-400">
+        {{ ($nonZeroOnly ?? true) ? 'Non-zero stock only' : 'Including zero-stock products' }}
+    </span>
+</div>
+
 @if($stock->isEmpty())
     <div class="bg-white rounded-2xl border border-gray-200 py-20 text-center">
         <div class="w-14 h-14 rounded-2xl bg-gray-100 flex items-center justify-center mx-auto mb-4">
@@ -5,8 +18,13 @@
                 <path stroke-linecap="round" stroke-linejoin="round" d="M3.75 3v11.25A2.25 2.25 0 006 16.5h2.25M3.75 3h-1.5m1.5 0h16.5m0 0h1.5m-1.5 0v11.25A2.25 2.25 0 0118 16.5h-2.25m-7.5 0h7.5m-7.5 0l-1 3m8.5-3l1 3m0 0l.5 1.5m-.5-1.5h-9.5m0 0l-.5 1.5" />
             </svg>
         </div>
-        <p class="text-sm font-semibold text-gray-900">No stock levels found</p>
-        <p class="text-xs text-gray-500 mt-1">Receive stock batches or adjust your date filter for {{ \Carbon\Carbon::parse($date)->format('d M Y') }}.</p>
+        @if($nonZeroOnly ?? true)
+            <p class="text-sm font-semibold text-gray-900">No non-zero stock levels found</p>
+            <p class="text-xs text-gray-500 mt-1">Uncheck <strong>Show only non-zero stock</strong> to view zero-stock products, or adjust your filters for {{ \Carbon\Carbon::parse($date)->format('d M Y') }}.</p>
+        @else
+            <p class="text-sm font-semibold text-gray-900">No stock levels found</p>
+            <p class="text-xs text-gray-500 mt-1">Receive stock batches or adjust your date filter for {{ \Carbon\Carbon::parse($date)->format('d M Y') }}.</p>
+        @endif
     </div>
 @else
     @php

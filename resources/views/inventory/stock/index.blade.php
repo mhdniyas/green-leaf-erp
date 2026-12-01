@@ -79,22 +79,25 @@
         </div>
     </div>
 
-    @if($showEmptyWarehouseProducts)
-        <div id="stock-empty-banner" class="mb-6 rounded-2xl border border-cyan-200 bg-cyan-50 p-4 text-sm text-cyan-950 shadow-xs">
-            <p class="font-black">Zero-stock products</p>
-            <p class="mt-1 font-semibold">Products with no current stock are shown as 0.000 kg.</p>
-        </div>
-    @endif
+    <div id="stock-empty-banner" @class([
+        'mb-6 rounded-2xl border border-cyan-200 bg-cyan-50 p-4 text-sm text-cyan-950 shadow-xs',
+        'hidden' => $nonZeroOnly,
+    ])>
+        <p class="font-black">Zero-stock products</p>
+        <p class="mt-1 font-semibold">Products with no current stock are shown as 0.000 kg.</p>
+    </div>
 
     <form id="stock-filter-form" method="GET" action="{{ route('inventory.stock.index') }}" class="mb-6 flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-xs sm:flex-row sm:items-end">
         <input type="hidden" name="date" id="filter-date" value="{{ $date }}">
         <input type="hidden" name="warehouse_id" id="filter-warehouse-id" value="{{ $selectedWarehouseId ?? '' }}">
         <input type="hidden" name="category" id="filter-category" value="{{ $selectedCategorySlug }}">
-        <fieldset class="flex h-10 items-center gap-3 rounded-xl border border-slate-200 px-3">
-            <legend class="sr-only">Stock visibility</legend>
-            <label class="flex items-center gap-1.5 text-xs font-black text-slate-700"><input type="radio" name="show_empty" value="0" @checked(! $showEmptyStock)> In stock</label>
-            <label class="flex items-center gap-1.5 text-xs font-black text-slate-700"><input type="radio" name="show_empty" value="1" @checked($showEmptyStock)> Show zero &amp; negative</label>
-        </fieldset>
+        <div class="flex h-10 items-center rounded-xl border border-slate-200 bg-slate-50/70 px-3">
+            <input type="hidden" name="non_zero" value="0">
+            <label for="stock-non-zero-checkbox" class="flex cursor-pointer items-center gap-2 text-xs font-black text-slate-800 select-none">
+                <input id="stock-non-zero-checkbox" type="checkbox" name="non_zero" value="1" @checked($nonZeroOnly) class="h-4 w-4 rounded border-slate-300 text-brand-600 focus:ring-brand-500">
+                <span>Show only non-zero stock</span>
+            </label>
+        </div>
         <label class="block flex-1">
             <span class="text-[10px] font-black uppercase tracking-[0.14em] text-slate-500">Search products</span>
             <input id="stock-search-input" type="search" name="search" value="{{ $search }}" placeholder="Name, SKU or category" autocomplete="off" class="mt-1.5 h-10 w-full rounded-xl border border-slate-200 bg-white px-3 text-sm font-semibold text-slate-900 focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500/20">
@@ -265,6 +268,8 @@
             const searchInput = document.getElementById('stock-search-input');
             const sortSelect = document.getElementById('stock-sort-select');
             const perPageSelect = document.getElementById('stock-per-page-select');
+            const nonZeroCheckbox = document.getElementById('stock-non-zero-checkbox');
+            const emptyBanner = document.getElementById('stock-empty-banner');
 
             function buildUrlFromForm(page = null) {
                 const url = new URL(stockIndexRoute, window.location.origin);
@@ -275,6 +280,7 @@
                         url.searchParams.set(k, str);
                     }
                 }
+                url.searchParams.set('non_zero', nonZeroCheckbox.checked ? '1' : '0');
                 if (page !== null && Number(page) > 1) {
                     url.searchParams.set('page', String(page));
                 } else {
@@ -291,7 +297,7 @@
                 const s = params.get('search') || '';
                 const sort = params.get('sort') || 'sku_asc';
                 const pp = params.get('per_page') || '24';
-                const showEmpty = params.has('show_empty') ? params.get('show_empty') : '1';
+                const nonZero = params.has('non_zero') ? params.get('non_zero') !== '0' : true;
 
                 document.getElementById('filter-date').value = d;
                 dateInput.value = d;
@@ -301,19 +307,30 @@
                 if (searchInput.value !== s) searchInput.value = s;
                 sortSelect.value = sort;
                 perPageSelect.value = pp;
-                filterForm.querySelectorAll('input[name="show_empty"]').forEach(r => {
-                    r.checked = (r.value === showEmpty);
-                });
+                nonZeroCheckbox.checked = nonZero;
+                if (emptyBanner) {
+                    emptyBanner.classList.toggle('hidden', nonZero);
+                }
 
-                // Update active tab styles
+                // Update active tab styles & hrefs
                 document.querySelectorAll('#stock-warehouse-tabs a').forEach(a => {
-                    const isMatch = (a.dataset.warehouseId || '') === wh;
+                    const tabWh = a.dataset.warehouseId || '';
+                    const tabUrl = new URL(url.toString());
+                    tabUrl.searchParams.delete('page');
+                    if (tabWh !== '') tabUrl.searchParams.set('warehouse_id', tabWh); else tabUrl.searchParams.delete('warehouse_id');
+                    a.href = tabUrl.toString();
+                    const isMatch = tabWh === wh;
                     a.className = isMatch
                         ? (wh === '' ? 'shrink-0 rounded-xl px-3 py-2 text-xs font-black transition bg-slate-950 text-white' : 'shrink-0 rounded-xl px-3 py-2 text-xs font-black transition bg-brand-600 text-white shadow-sm')
                         : 'shrink-0 rounded-xl px-3 py-2 text-xs font-black transition border border-slate-200 bg-white text-slate-600 hover:border-brand-200 hover:bg-brand-50';
                 });
                 document.querySelectorAll('#stock-category-tabs a').forEach(a => {
-                    const isMatch = (a.dataset.categorySlug || '') === cat;
+                    const tabCat = a.dataset.categorySlug || '';
+                    const tabUrl = new URL(url.toString());
+                    tabUrl.searchParams.delete('page');
+                    if (tabCat !== '') tabUrl.searchParams.set('category', tabCat); else tabUrl.searchParams.delete('category');
+                    a.href = tabUrl.toString();
+                    const isMatch = tabCat === cat;
                     a.className = isMatch
                         ? (cat === '' ? 'shrink-0 rounded-xl px-3 py-2 text-xs font-black transition bg-slate-950 text-white' : 'shrink-0 rounded-xl px-3 py-2 text-xs font-black transition bg-emerald-600 text-white shadow-sm')
                         : 'shrink-0 rounded-xl px-3 py-2 text-xs font-black transition border border-slate-200 bg-white text-slate-600 hover:border-emerald-200 hover:bg-emerald-50';
@@ -402,11 +419,7 @@
                 }, 250);
             });
 
-            [sortSelect, perPageSelect].forEach(el => {
-                el.addEventListener('change', () => loadStockUrl(buildUrlFromForm()));
-            });
-
-            filterForm.querySelectorAll('input[name="show_empty"]').forEach(el => {
+            [sortSelect, perPageSelect, nonZeroCheckbox].forEach(el => {
                 el.addEventListener('change', () => loadStockUrl(buildUrlFromForm()));
             });
 

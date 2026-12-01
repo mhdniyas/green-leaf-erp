@@ -24,6 +24,8 @@
         @if($warehouseName) | Warehouse: <strong>{{ $warehouseName }}</strong> @else | Warehouse: <strong>All Warehouses</strong> @endif
         @if($categoryName) | Category: <strong>{{ $categoryName }}</strong> @endif
         @if($search !== '') | Search: <strong>{{ $search }}</strong> @endif
+        | Stock Filter: <strong>{{ ($nonZeroOnly ?? true) ? 'Non-Zero Stock Only' : 'All Products (Including Zero)' }}</strong>
+        @if(!empty($sort)) | Sort: <strong>{{ $sort }}</strong> @endif
         | Products: <strong>{{ $productGroups->count() }}</strong>
     </div>
 

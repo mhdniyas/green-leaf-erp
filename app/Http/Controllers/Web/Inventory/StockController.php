@@ -92,6 +92,7 @@ class StockController extends Controller
             'categories' => $data['categories'],
             'selectedCategoryId' => $data['selectedCategoryId'],
             'selectedCategorySlug' => $data['selectedCategorySlug'],
+            'nonZeroOnly' => $data['nonZeroOnly'],
             'showEmptyStock' => $data['showEmptyStock'],
             'showAdjustmentTotals' => true,
             'showEmptyWarehouseProducts' => $data['showEmptyWarehouseProducts'],
@@ -155,6 +156,8 @@ class StockController extends Controller
             'warehouseName' => $warehouseName,
             'categoryName' => $categoryName,
             'search' => $data['search'],
+            'sort' => $data['sort'],
+            'nonZeroOnly' => $data['nonZeroOnly'],
             'negativeProductCount' => $data['negativeProductCount'],
             'belowBufferProductCount' => $data['belowBufferProductCount'],
             'carryoverProductCount' => $data['carryoverProductCount'],
@@ -174,6 +177,7 @@ class StockController extends Controller
      *     selectedCategorySlug: string,
      *     search: string,
      *     sort: string,
+     *     nonZeroOnly: bool,
      *     showEmptyStock: bool,
      *     showEmptyWarehouseProducts: bool,
      *     productGroups: Collection<int|string, Collection<int, object>>,
@@ -286,7 +290,10 @@ class StockController extends Controller
             ->map(static fn (array $row): object => (object) $row)
             ->values();
 
-        $showEmptyStock = ! $request->has('show_empty') || $request->boolean('show_empty');
+        $nonZeroOnly = $request->has('non_zero')
+            ? $request->boolean('non_zero')
+            : ($request->has('show_empty') ? ! $request->boolean('show_empty') : true);
+        $showEmptyStock = ! $nonZeroOnly;
         $showEmptyWarehouseProducts = $showEmptyStock;
 
         if ($showEmptyWarehouseProducts) {
@@ -336,6 +343,11 @@ class StockController extends Controller
         $stockByProduct = $stockRows->groupBy('product_id');
 
         $productGroups = $stockByProduct
+            ->when($nonZeroOnly, function (Collection $groups): Collection {
+                return $groups->filter(fn (Collection $grades): bool => $grades->contains(
+                    fn (object $entry): bool => abs((float) $entry->current_stock) > 0.0001
+                ));
+            })
             ->filter(function (Collection $grades) use ($search): bool {
                 if ($search === '') {
                     return true;
@@ -416,6 +428,7 @@ class StockController extends Controller
             'selectedCategorySlug' => $selectedCategorySlug,
             'search' => $search,
             'sort' => $sort,
+            'nonZeroOnly' => $nonZeroOnly,
             'showEmptyStock' => $showEmptyStock,
             'showEmptyWarehouseProducts' => $showEmptyWarehouseProducts,
             'productGroups' => $productGroups,
