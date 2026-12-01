@@ -25,6 +25,7 @@ use App\Models\ShopOrderItem;
 use App\Models\StockAdjustment;
 use App\Models\StockBatch;
 use App\Models\StockMovement;
+use App\Models\Warehouse;
 use App\Models\WastageEntry;
 use App\Services\Purchasing\DailyPurchaserPriceSyncService;
 use App\Services\Purchasing\PurchaserReadCacheService;
@@ -78,7 +79,7 @@ class PurchaserCacheInvalidationObserver
             $model instanceof ShopOrder,
             $model instanceof ShopOrderItem,
             $model instanceof ShopInvoice,
-            $model instanceof ShopInvoiceItem => ['orders'],
+            $model instanceof ShopInvoiceItem => ['orders', 'inventory_stock'],
             $model instanceof PurchaserCart, $model instanceof PurchaserCartItem, $model instanceof PurchaseInvoice => ['carts'],
             $model instanceof DailyProductPrice,
             $model instanceof DailyProductPriceRevision,
@@ -87,7 +88,8 @@ class PurchaserCacheInvalidationObserver
             $model instanceof PurchaseGradePrice => ['prices'],
             $model instanceof Product, $model instanceof Category, $model instanceof ProductUnit,
             $model instanceof StockMovement, $model instanceof StockBatch, $model instanceof StockAdjustment, $model instanceof WastageEntry,
-            $model instanceof GoodsReceived, $model instanceof GoodsReceivedItem => ['products', 'carts'],
+            $model instanceof GoodsReceived, $model instanceof GoodsReceivedItem => ['products', 'carts', 'inventory_stock'],
+            $model instanceof Warehouse => ['inventory_stock'],
             $model instanceof BusinessSetting => ['settings'],
             default => [],
         };

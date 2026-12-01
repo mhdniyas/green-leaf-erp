@@ -129,6 +129,7 @@ class AppServiceProvider extends ServiceProvider
         WastageEntry::observe($purchaserObserver);
         GoodsReceived::observe($purchaserObserver);
         GoodsReceivedItem::observe($purchaserObserver);
+        Warehouse::observe($purchaserObserver);
 
         Product::saved(fn () => WarehouseSalesCache::forgetProducts());
         Product::deleted(fn () => WarehouseSalesCache::forgetProducts());

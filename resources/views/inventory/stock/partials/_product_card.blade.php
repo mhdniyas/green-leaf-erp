@@ -144,7 +144,7 @@
     {{-- Square Image Header --}}
     <div class="relative aspect-square w-full bg-slate-50 dark:bg-slate-800/60 overflow-hidden flex items-center justify-center p-3 border-b border-gray-100 dark:border-slate-800">
         @if($productImage)
-            <img src="{{ asset('storage/' . $productImage) }}" class="w-full h-full object-cover rounded-xl group-hover:scale-105 transition-transform duration-300" alt="{{ $productName }}">
+            <img src="{{ asset('storage/' . $productImage) }}" loading="lazy" class="w-full h-full object-cover rounded-xl group-hover:scale-105 transition-transform duration-300" alt="{{ $productName }}">
         @else
             <div class="w-full h-full rounded-xl bg-gradient-to-br from-slate-100 to-slate-200/70 dark:from-slate-800 dark:to-slate-700/70 flex flex-col items-center justify-center text-slate-400 group-hover:scale-105 transition-transform duration-300">
                 <svg class="w-10 h-10 stroke-[1.5] text-slate-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
