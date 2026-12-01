@@ -508,4 +508,229 @@ class CreditNoteInventorySelectorTest extends TestCase
         // Bounded query count (no N+1 across 50 products)
         $this->assertLessThan(15, count($queries));
     }
+
+    public function test_negative_sorted_batch_is_not_clamped_to_zero_and_grade_b_is_auto_selected(): void
+    {
+        $productNeg = Product::factory()->create([
+            'category_id' => $this->catVeg->id,
+            'name' => 'Radish Reconciliation Test',
+            'sku' => '701',
+            'unit' => 'kg',
+            'is_active' => true,
+        ]);
+        $productGradeB = Product::factory()->create([
+            'category_id' => $this->catVeg->id,
+            'name' => 'Grade B Only Product',
+            'sku' => '702',
+            'unit' => 'kg',
+            'is_active' => true,
+        ]);
+
+        // Batch 1: sorted with -4 kg deficit (in=0, out=4)
+        $negBatch = StockBatch::create([
+            'product_id' => $productNeg->id,
+            'warehouse_id' => $this->warehouseA->id,
+            'created_by' => $this->admin->id,
+            'reference' => 'NEG-1',
+            'received_at' => today()->toDateString(),
+            'total_kg' => 0,
+            'cost_per_kg' => 20,
+            'status' => BatchStatus::Sorted->value,
+            'warehouse_receive_pending' => false,
+            'purchase_grade' => 'A',
+        ]);
+        StockMovement::create([
+            'batch_id' => $negBatch->id,
+            'product_id' => $productNeg->id,
+            'warehouse_id' => $this->warehouseA->id,
+            'created_by' => $this->admin->id,
+            'grade' => 'A',
+            'type' => StockMovementType::Out->value,
+            'quantity' => 4,
+            'cost_per_unit' => 20,
+        ]);
+
+        // Batch 2: sorted with +4 kg surplus (in=5, out=1) -> net should be 0, NOT 4
+        $posBatch = StockBatch::create([
+            'product_id' => $productNeg->id,
+            'warehouse_id' => $this->warehouseA->id,
+            'created_by' => $this->admin->id,
+            'reference' => 'POS-1',
+            'received_at' => today()->toDateString(),
+            'total_kg' => 5,
+            'cost_per_kg' => 20,
+            'status' => BatchStatus::Sorted->value,
+            'warehouse_receive_pending' => false,
+            'purchase_grade' => 'A',
+        ]);
+        StockMovement::create([
+            'batch_id' => $posBatch->id,
+            'product_id' => $productNeg->id,
+            'warehouse_id' => $this->warehouseA->id,
+            'created_by' => $this->admin->id,
+            'grade' => 'A',
+            'type' => StockMovementType::In->value,
+            'quantity' => 5,
+            'cost_per_unit' => 20,
+        ]);
+        StockMovement::create([
+            'batch_id' => $posBatch->id,
+            'product_id' => $productNeg->id,
+            'warehouse_id' => $this->warehouseA->id,
+            'created_by' => $this->admin->id,
+            'grade' => 'A',
+            'type' => StockMovementType::Out->value,
+            'quantity' => 1,
+            'cost_per_unit' => 20,
+        ]);
+
+        // Product with stock ONLY in Grade B
+        $gradeBBatch = StockBatch::create([
+            'product_id' => $productGradeB->id,
+            'warehouse_id' => $this->warehouseA->id,
+            'created_by' => $this->admin->id,
+            'reference' => 'GB-1',
+            'received_at' => today()->toDateString(),
+            'total_kg' => 12,
+            'cost_per_kg' => 30,
+            'status' => BatchStatus::Sorted->value,
+            'warehouse_receive_pending' => false,
+            'purchase_grade' => 'B',
+        ]);
+        StockMovement::create([
+            'batch_id' => $gradeBBatch->id,
+            'product_id' => $productGradeB->id,
+            'warehouse_id' => $this->warehouseA->id,
+            'created_by' => $this->admin->id,
+            'grade' => 'B',
+            'type' => StockMovementType::In->value,
+            'quantity' => 12,
+            'cost_per_unit' => 30,
+        ]);
+
+        $prepare = $this->actingAs($this->admin)->postJson(
+            route('admin.cashbook.credit-notes.inventory-selector.prepare'),
+            [
+                'module' => 'warehouse',
+                'return_url' => route('admin.cashbook.warehouse-credit-notes.create', [], false),
+                'context' => [
+                    'warehouse_id' => $this->warehouseA->id,
+                    'movement_direction' => 'out',
+                ],
+                'form_state' => ['rows' => []],
+            ]
+        )->assertOk();
+
+        $token = $prepare->json('token');
+
+        $res = $this->actingAs($this->admin)->getJson(
+            route('admin.cashbook.credit-notes.inventory-selector.products', [
+                'token' => $token,
+                'sort_by' => 'sku',
+                'sort_dir' => 'asc',
+            ])
+        )->assertOk();
+
+        $itemsById = collect($res->json('items'))->keyBy('id');
+        $this->assertEquals(0.0, $itemsById[$productNeg->id]['available_stock']);
+        $this->assertSame('zero', $itemsById[$productNeg->id]['stock_status']);
+        $this->assertEquals(12.0, $itemsById[$productGradeB->id]['available_stock']);
+        $this->assertSame('in_stock', $itemsById[$productGradeB->id]['stock_status']);
+        $this->assertEquals(12.0, $itemsById[$productGradeB->id]['grade_stock']['B']);
+
+        // Commit Grade B product and verify Grade B is auto-selected instead of Grade A
+        $commitRes = $this->actingAs($this->admin)->post(
+            route('admin.cashbook.credit-notes.inventory-selector.commit', ['token' => $token]),
+            ['product_ids' => [$productGradeB->id]]
+        );
+        $commitRes->assertRedirect();
+
+        $restored = session("credit_note_inventory_restore.{$this->admin->id}.{$token}");
+        $this->assertSame('B', $restored['form_state']['rows'][0]['grade']);
+        $this->assertEquals(12.0, $restored['form_state']['rows'][0]['available_qty']);
+
+        // Consumed token: /products returns 410 with consumed=true and return_url
+        $this->actingAs($this->admin)->getJson(
+            route('admin.cashbook.credit-notes.inventory-selector.products', ['token' => $token])
+        )->assertStatus(410)
+            ->assertJsonPath('consumed', true);
+
+        // Consumed token: idempotent commit redirects back without duplicating
+        $this->actingAs($this->admin)->post(
+            route('admin.cashbook.credit-notes.inventory-selector.commit', ['token' => $token]),
+            ['product_ids' => [$productGradeB->id]]
+        )->assertRedirect();
+        $this->assertCount(1, session("credit_note_inventory_restore.{$this->admin->id}.{$token}")['form_state']['rows']);
+    }
+
+    public function test_duplicate_products_are_rejected_and_bulk_stock_endpoint_works(): void
+    {
+        $p1 = Product::factory()->create([
+            'category_id' => $this->catVeg->id,
+            'name' => 'Duplicate Guard Product',
+            'sku' => '801',
+            'unit' => 'kg',
+            'is_active' => true,
+        ]);
+        $batch = StockBatch::create([
+            'product_id' => $p1->id,
+            'warehouse_id' => $this->warehouseA->id,
+            'created_by' => $this->admin->id,
+            'reference' => 'DUP-1',
+            'received_at' => today()->toDateString(),
+            'total_kg' => 8,
+            'cost_per_kg' => 25,
+            'status' => BatchStatus::Sorted->value,
+            'warehouse_receive_pending' => false,
+            'purchase_grade' => 'A',
+        ]);
+        StockMovement::create([
+            'batch_id' => $batch->id,
+            'product_id' => $p1->id,
+            'warehouse_id' => $this->warehouseA->id,
+            'created_by' => $this->admin->id,
+            'grade' => 'A',
+            'type' => StockMovementType::In->value,
+            'quantity' => 8,
+            'cost_per_unit' => 25,
+        ]);
+
+        $prepare = $this->actingAs($this->admin)->postJson(
+            route('admin.cashbook.credit-notes.inventory-selector.prepare'),
+            [
+                'module' => 'warehouse',
+                'return_url' => route('admin.cashbook.warehouse-credit-notes.create', [], false),
+                'context' => [
+                    'warehouse_id' => $this->warehouseA->id,
+                    'movement_direction' => 'out',
+                ],
+                'form_state' => ['rows' => [['product_id' => $p1->id, 'grade' => 'A']]],
+                'existing_product_ids' => [$p1->id],
+            ]
+        )->assertOk();
+
+        $token = $prepare->json('token');
+
+        // Re-committing already-added product should fail validation
+        $this->actingAs($this->admin)->postJson(
+            route('admin.cashbook.credit-notes.inventory-selector.commit', ['token' => $token]),
+            ['product_ids' => [$p1->id]]
+        )->assertStatus(422);
+
+        // Bulk stock availability endpoint returns deduplicated grade-wise stock
+        $bulkRes = $this->actingAs($this->admin)->postJson(
+            route('admin.cashbook.warehouse-credit-notes.stock-availability.bulk'),
+            [
+                'warehouse_id' => $this->warehouseA->id,
+                'items' => [
+                    ['product_id' => $p1->id, 'grade' => 'A'],
+                    ['product_id' => $p1->id, 'grade' => 'A'],
+                    ['product_id' => $p1->id, 'grade' => 'B'],
+                ],
+            ]
+        )->assertOk();
+
+        $this->assertEquals(8.0, $bulkRes->json("items.{$p1->id}:A.available_qty"));
+        $this->assertEquals(0.0, $bulkRes->json("items.{$p1->id}:B.available_qty"));
+    }
 }

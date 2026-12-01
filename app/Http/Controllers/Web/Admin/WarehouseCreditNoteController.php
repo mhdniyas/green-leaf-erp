@@ -420,6 +420,57 @@ class WarehouseCreditNoteController extends Controller
         ]);
     }
 
+    public function bulkStockAvailability(Request $request): JsonResponse
+    {
+        $user = $this->requireAuthorizedUser($request, CashbookAccess::WarehouseCreditNotesManage);
+
+        $validated = $request->validate([
+            'warehouse_id' => ['required', 'integer', 'exists:warehouses,id'],
+            'items' => ['required', 'array', 'min:1', 'max:200'],
+            'items.*.product_id' => ['required', 'integer', 'exists:products,id'],
+            'items.*.grade' => ['required', 'string'],
+        ]);
+
+        $warehouseId = (int) $validated['warehouse_id'];
+        $this->assertWarehouseScope($user, $warehouseId);
+
+        $pairs = [];
+        $productIds = [];
+        foreach ($validated['items'] as $item) {
+            $pId = (int) $item['product_id'];
+            $gradeStr = strtoupper(trim((string) $item['grade']));
+            $pairs[$pId.':'.$gradeStr] = ['product_id' => $pId, 'grade' => $gradeStr];
+            $productIds[$pId] = $pId;
+        }
+
+        $breakdowns = $this->stockLedgerService->availableLoadoutStockBreakdownsForProducts(
+            array_values($productIds),
+            $warehouseId,
+        );
+
+        $results = [];
+        foreach ($pairs as $key => $pair) {
+            $pId = $pair['product_id'];
+            $grade = ProductGrade::tryResolve($pair['grade']);
+            if (! $grade instanceof ProductGrade || $grade === ProductGrade::Damage) {
+                $results[$key] = ['available_qty' => 0.0, 'estimated_fifo_rate' => 0.0];
+
+                continue;
+            }
+
+            $gVal = $grade->value;
+            $availableQty = round((float) ($breakdowns[$pId][$gVal]['grade_stock'] ?? 0.0), 3);
+            $estimatedRate = $this->estimateFifoRate($pId, $warehouseId, $grade);
+
+            $results[$key] = [
+                'available_qty' => $availableQty,
+                'estimated_fifo_rate' => $estimatedRate,
+            ];
+        }
+
+        return response()->json(['items' => $results]);
+    }
+
     private function estimateFifoRate(int $productId, int $warehouseId, ProductGrade $grade): float
     {
         $rows = StockMovement::query()

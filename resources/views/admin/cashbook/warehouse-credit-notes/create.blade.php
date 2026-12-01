@@ -158,10 +158,10 @@
          creditNoteUuid: '{{ $isEdit && $creditNote ? $creditNote->public_uuid : '' }}',
          searchUrl: '{{ route('admin.cashbook.warehouse-credit-notes.search-products') }}',
          stockUrl: '{{ route('admin.cashbook.warehouse-credit-notes.stock-availability') }}',
+         bulkStockUrl: '{{ route('admin.cashbook.warehouse-credit-notes.stock-availability.bulk') }}',
          inventorySelectorPrepareUrl: '{{ route('admin.cashbook.credit-notes.inventory-selector.prepare') }}',
          rows: @js($initialRows)
-     })"
-     x-init="init()">
+     })">
 
     {{-- Top Navigation --}}
     <div class="flex items-center justify-between border-b border-slate-200/80 pb-4">
@@ -530,6 +530,7 @@ function warehouseCreditNoteForm(config) {
         reason: config.reason || 'shortage',
         searchUrl: config.searchUrl,
         stockUrl: config.stockUrl,
+        bulkStockUrl: config.bulkStockUrl,
         inventorySelectorPrepareUrl: config.inventorySelectorPrepareUrl,
         creditNoteUuid: config.creditNoteUuid || '',
         isOpeningInventorySelector: false,
@@ -549,13 +550,9 @@ function warehouseCreditNoteForm(config) {
                     this.reason = this.availableReasons()[0].value;
                 }
                 this.syncRowActions();
+            } else if (this.warehouseId) {
+                this.fetchBulkRowStock();
             }
-
-            this.rows.forEach((row, index) => {
-                if (row.product_id && this.warehouseId) {
-                    this.fetchRowStock(index);
-                }
-            });
         },
 
         availableReasons() {
@@ -624,12 +621,12 @@ function warehouseCreditNoteForm(config) {
                 return;
             }
             const action = this.resolvedAction();
-            this.rows.forEach((row, index) => {
+            this.rows.forEach((row) => {
                 row.inventory_action = action;
-                if (action !== 'in' && row.product_id && this.warehouseId) {
-                    this.fetchRowStock(index);
-                }
             });
+            if (action !== 'in' && this.warehouseId) {
+                this.fetchBulkRowStock();
+            }
         },
 
         async openInventorySelector() {
@@ -749,11 +746,85 @@ function warehouseCreditNoteForm(config) {
         },
 
         refreshAllStock() {
-            this.rows.forEach((row, index) => {
-                if (row.product_id) {
-                    this.fetchRowStock(index);
+            this.fetchBulkRowStock();
+        },
+
+        async fetchBulkRowStock() {
+            if (!this.warehouseId) {
+                return;
+            }
+            const targetRows = this.rows.filter(r => Boolean(r.product_id));
+            if (targetRows.length === 0) {
+                return;
+            }
+
+            const payloadItems = [];
+            const seenKeys = new Set();
+            const seqByRow = new Map();
+
+            targetRows.forEach((row) => {
+                const seq = ++row.stock_req_seq;
+                seqByRow.set(row, seq);
+                row.loading_stock = true;
+                row.stock_error = '';
+                const key = `${Number(row.product_id)}:${String(row.grade || 'A').toUpperCase()}`;
+                if (!seenKeys.has(key)) {
+                    seenKeys.add(key);
+                    payloadItems.push({
+                        product_id: Number(row.product_id),
+                        grade: String(row.grade || 'A')
+                    });
                 }
             });
+
+            try {
+                const res = await fetch(this.bulkStockUrl, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-CSRF-TOKEN': '{{ csrf_token() }}',
+                        'Accept': 'application/json'
+                    },
+                    body: JSON.stringify({
+                        warehouse_id: Number(this.warehouseId),
+                        items: payloadItems
+                    })
+                });
+                if (!res.ok) {
+                    throw new Error('Failed to load bulk stock availability');
+                }
+                const data = await res.json();
+                const map = data.items || {};
+
+                targetRows.forEach((row) => {
+                    if (seqByRow.get(row) !== row.stock_req_seq) {
+                        return;
+                    }
+                    const key = `${Number(row.product_id)}:${String(row.grade || 'A').toUpperCase()}`;
+                    const entry = map[key];
+                    if (entry) {
+                        row.available_qty = entry.available_qty ?? null;
+                        const action = this.rowEffectiveAction(row);
+                        if (action !== 'in' || !row.valuation_rate || Number(row.valuation_rate) === 0) {
+                            row.valuation_rate = entry.estimated_fifo_rate ?? 0;
+                        }
+                    } else {
+                        row.stock_error = 'Unable to verify available stock.';
+                    }
+                });
+            } catch (e) {
+                targetRows.forEach((row) => {
+                    if (seqByRow.get(row) === row.stock_req_seq) {
+                        row.stock_error = 'Unable to fetch stock availability.';
+                    }
+                });
+            } finally {
+                targetRows.forEach((row) => {
+                    if (seqByRow.get(row) === row.stock_req_seq) {
+                        row.loading_stock = false;
+                    }
+                });
+            }
         },
 
         async fetchRowStock(index) {

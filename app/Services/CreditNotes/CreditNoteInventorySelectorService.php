@@ -4,9 +4,7 @@ declare(strict_types=1);
 
 namespace App\Services\CreditNotes;
 
-use App\Enums\Inventory\BatchStatus;
 use App\Enums\Inventory\ProductGrade;
-use App\Enums\Inventory\StockMovementType;
 use App\Enums\Warehouse\WarehouseCreditInventoryAction;
 use App\Models\Category;
 use App\Models\Product;
@@ -17,12 +15,13 @@ use App\Models\Supplier;
 use App\Models\User;
 use App\Models\Warehouse;
 use App\Models\WarehouseCreditNote;
+use App\Services\Inventory\StockLedgerService;
 use App\Services\Pricing\ApprovedDailyPriceResolver;
 use App\Support\CashbookAccess;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\ValidationException;
 
 class CreditNoteInventorySelectorService
@@ -51,6 +50,7 @@ class CreditNoteInventorySelectorService
 
     public function __construct(
         private readonly ApprovedDailyPriceResolver $dailyPriceResolver,
+        private readonly StockLedgerService $stockLedgerService,
     ) {}
 
     /**
@@ -143,14 +143,16 @@ class CreditNoteInventorySelectorService
                 }
             });
 
-        $stockMap = [];
-        if ($showStock && $warehouseId !== null) {
-            $stockMap = $this->computeWarehouseStockMap($warehouseId);
-        }
-
         // If sorting by stock or filtering to in-stock only, we resolve stock across the filtered eligible set
         if ($showStock && ($sortBy === 'stock' || $stockFilter === 'in_stock')) {
             $allRows = (clone $baseQuery)->get();
+            $allIds = $allRows->pluck('id')->map(fn ($id): int => (int) $id)->all();
+            $stockResult = $warehouseId !== null
+                ? $this->resolveWarehouseStockForProducts($warehouseId, $allIds)
+                : ['map' => [], 'failed' => false];
+            $stockMap = $stockResult['map'];
+            $stockFailed = $stockResult['failed'];
+
             $enriched = $allRows->map(function (Product $product) use ($stockMap): array {
                 $stock = $this->computeProductWarehouseStock($stockMap[(int) $product->id] ?? []);
 
@@ -161,11 +163,11 @@ class CreditNoteInventorySelectorService
                 ];
             });
 
-            if ($stockFilter === 'in_stock') {
+            if ($stockFilter === 'in_stock' && ! $stockFailed) {
                 $enriched = $enriched->filter(fn (array $row): bool => $row['stock'] > 0.0001)->values();
             }
 
-            if ($sortBy === 'stock') {
+            if ($sortBy === 'stock' && ! $stockFailed) {
                 $enriched = $enriched->sort(function (array $a, array $b) use ($sortDir): int {
                     $cmp = $a['stock'] <=> $b['stock'];
                     if ($cmp === 0) {
@@ -176,7 +178,7 @@ class CreditNoteInventorySelectorService
                 })->values();
             } else {
                 // Re-apply SQL-equivalent sort in memory when in_stock filtered
-                $enriched = $this->sortEnrichedCollection($enriched, $sortBy, $sortDir);
+                $enriched = $this->sortEnrichedCollection($enriched, $sortBy === 'stock' ? 'sku' : $sortBy, $sortDir);
             }
 
             $total = $enriched->count();
@@ -187,7 +189,7 @@ class CreditNoteInventorySelectorService
             $pageProductIds = $slice->map(fn (array $r): int => (int) $r['model']->id)->all();
             $unitsByProduct = $this->loadUnitsForProducts($pageProductIds);
 
-            $items = $slice->map(function (array $row) use ($unitsByProduct, $showStock): array {
+            $items = $slice->map(function (array $row) use ($unitsByProduct, $showStock, $stockFailed): array {
                 /** @var Product $product */
                 $product = $row['model'];
 
@@ -195,8 +197,9 @@ class CreditNoteInventorySelectorService
                     product: $product,
                     units: $unitsByProduct[(int) $product->id] ?? $this->defaultUnitsForProduct($product),
                     showStock: $showStock,
-                    availableStock: $row['stock'],
-                    gradeStock: $row['grade_stock'],
+                    availableStock: $stockFailed ? null : $row['stock'],
+                    gradeStock: $stockFailed ? [] : $row['grade_stock'],
+                    stockLookupFailed: $stockFailed,
                 );
             })->all();
 
@@ -213,6 +216,7 @@ class CreditNoteInventorySelectorService
                 'sort_by' => $sortBy,
                 'sort_dir' => $sortDir,
                 'show_stock' => $showStock,
+                'stock_lookup_failed' => $stockFailed,
             ];
         }
 
@@ -224,8 +228,18 @@ class CreditNoteInventorySelectorService
         $pageProductIds = $pageModels->pluck('id')->map(fn ($id): int => (int) $id)->all();
         $unitsByProduct = $this->loadUnitsForProducts($pageProductIds);
 
-        $items = $pageModels->map(function (Product $product) use ($unitsByProduct, $showStock, $stockMap): array {
-            $stock = $showStock ? $this->computeProductWarehouseStock($stockMap[(int) $product->id] ?? []) : ['total' => null, 'grades' => []];
+        $stockFailed = false;
+        $stockMap = [];
+        if ($showStock && $warehouseId !== null && ! empty($pageProductIds)) {
+            $stockResult = $this->resolveWarehouseStockForProducts($warehouseId, $pageProductIds);
+            $stockMap = $stockResult['map'];
+            $stockFailed = $stockResult['failed'];
+        }
+
+        $items = $pageModels->map(function (Product $product) use ($unitsByProduct, $showStock, $stockMap, $stockFailed): array {
+            $stock = ($showStock && ! $stockFailed)
+                ? $this->computeProductWarehouseStock($stockMap[(int) $product->id] ?? [])
+                : ['total' => null, 'grades' => []];
 
             return $this->serializeProductRow(
                 product: $product,
@@ -233,6 +247,7 @@ class CreditNoteInventorySelectorService
                 showStock: $showStock,
                 availableStock: $stock['total'],
                 gradeStock: $stock['grades'],
+                stockLookupFailed: $stockFailed,
             );
         })->values()->all();
 
@@ -249,6 +264,7 @@ class CreditNoteInventorySelectorService
             'sort_by' => $sortBy,
             'sort_dir' => $sortDir,
             'show_stock' => $showStock,
+            'stock_lookup_failed' => $stockFailed,
         ];
     }
 
@@ -257,9 +273,10 @@ class CreditNoteInventorySelectorService
      *
      * @param  array<string, mixed>  $context
      * @param  list<int>  $productIds
+     * @param  list<int>  $existingProductIds
      * @return list<array<string, mixed>>
      */
-    public function validateAndBuildAddedLines(User $user, string $module, array $context, array $productIds): array
+    public function validateAndBuildAddedLines(User $user, string $module, array $context, array $productIds, array $existingProductIds = []): array
     {
         $resolvedContext = $this->authorizeAndResolveContext($user, $module, $context);
 
@@ -268,14 +285,22 @@ class CreditNoteInventorySelectorService
             return [];
         }
 
+        $existingLookup = array_flip(array_values(array_unique(array_filter(array_map('intval', $existingProductIds), fn (int $id): bool => $id > 0))));
+        $newIds = array_values(array_filter($cleanIds, fn (int $id): bool => ! isset($existingLookup[$id])));
+        if (empty($newIds)) {
+            throw ValidationException::withMessages([
+                'product_ids' => 'All selected products are already added to this credit note.',
+            ]);
+        }
+
         $eligibleProducts = $this->eligibleProductsQuery($module, $resolvedContext)
-            ->whereIn('products.id', $cleanIds)
+            ->whereIn('products.id', $newIds)
             ->with('orderUnits:id,product_id,unit,label,conversion_to_base')
             ->get(['products.id', 'products.name', 'products.sku', 'products.unit'])
             ->keyBy('id');
 
         $orderedProducts = [];
-        foreach ($cleanIds as $id) {
+        foreach ($newIds as $id) {
             if ($eligibleProducts->has($id)) {
                 $orderedProducts[] = $eligibleProducts->get($id);
             }
@@ -655,7 +680,19 @@ class CreditNoteInventorySelectorService
         bool $showStock,
         ?float $availableStock,
         array $gradeStock,
+        bool $stockLookupFailed = false,
     ): array {
+        $stockStatus = 'na';
+        if ($showStock) {
+            if ($stockLookupFailed || $availableStock === null) {
+                $stockStatus = 'error';
+            } elseif ($availableStock > 0.0001) {
+                $stockStatus = 'in_stock';
+            } else {
+                $stockStatus = 'zero';
+            }
+        }
+
         return [
             'id' => (int) $product->id,
             'sku' => (string) ($product->sku ?? ''),
@@ -667,6 +704,7 @@ class CreditNoteInventorySelectorService
             'show_stock' => $showStock,
             'available_stock' => $availableStock,
             'grade_stock' => $gradeStock,
+            'stock_status' => $stockStatus,
         ];
     }
 
@@ -727,24 +765,61 @@ class CreditNoteInventorySelectorService
     private function buildWarehouseLines(array $products, array $context): array
     {
         $action = (string) ($context['resolved_action'] ?? WarehouseCreditInventoryAction::Out->value);
+        $warehouseId = ! empty($context['warehouse_id']) ? (int) $context['warehouse_id'] : null;
+        $isStockOutAction = $action !== WarehouseCreditInventoryAction::In->value;
+
+        $stockMap = [];
+        $stockFailed = false;
+        if ($isStockOutAction && $warehouseId !== null && ! empty($products)) {
+            $productIds = array_map(static fn (Product $p): int => (int) $p->id, $products);
+            $stockResult = $this->resolveWarehouseStockForProducts($warehouseId, $productIds);
+            $stockMap = $stockResult['map'];
+            $stockFailed = $stockResult['failed'];
+        }
 
         $lines = [];
         foreach ($products as $product) {
             $units = $this->defaultUnitsForProduct($product);
+            $pId = (int) $product->id;
+            $gradeMap = $stockMap[$pId] ?? [];
+
+            $selectedGrade = ProductGrade::GradeA->value;
+            $availableQty = null;
+
+            if ($isStockOutAction && ! $stockFailed) {
+                $eligibleGrades = [];
+                foreach ([ProductGrade::GradeA->value, ProductGrade::GradeB->value, ProductGrade::GradeC->value, ProductGrade::Unsorted->value] as $g) {
+                    if ((float) ($gradeMap[$g] ?? 0.0) > 0.0001) {
+                        $eligibleGrades[] = $g;
+                    }
+                }
+
+                // Auto-select single eligible grade when Grade A has zero stock; never silently transfer grades.
+                if ((float) ($gradeMap[ProductGrade::GradeA->value] ?? 0.0) > 0.0001) {
+                    $selectedGrade = ProductGrade::GradeA->value;
+                } elseif (count($eligibleGrades) === 1) {
+                    $selectedGrade = $eligibleGrades[0];
+                } elseif (count($eligibleGrades) > 1) {
+                    $selectedGrade = $eligibleGrades[0];
+                }
+
+                $availableQty = round((float) ($gradeMap[$selectedGrade] ?? 0.0), 3);
+            }
+
             $lines[] = [
-                'product_id' => (int) $product->id,
+                'product_id' => $pId,
                 'product_name' => (string) $product->name,
                 'product_sku' => (string) ($product->sku ?? ''),
-                'grade' => ProductGrade::GradeA->value,
+                'grade' => $selectedGrade,
                 'inventory_action' => $action,
                 'unit' => $units[0]['unit'],
                 'units' => $units,
                 'quantity' => '',
                 'valuation_rate' => '0',
                 'notes' => '',
-                'available_qty' => null,
+                'available_qty' => $availableQty,
                 'loading_stock' => false,
-                'stock_error' => '',
+                'stock_error' => $stockFailed ? 'Unable to verify available stock.' : '',
                 'stock_req_seq' => 0,
             ];
         }
@@ -781,149 +856,38 @@ class CreditNoteInventorySelectorService
     }
 
     /**
-     * Compute warehouse-wide stock availability per product and grade in bulk SQL queries (no N+1).
+     * Resolve warehouse-wide stock availability per product and grade using the authoritative StockLedgerService.
      *
-     * @return array<int, array<string, float>>
+     * @param  list<int>  $productIds
+     * @return array{map: array<int, array<string, float>>, failed: bool}
      */
-    private function computeWarehouseStockMap(int $warehouseId): array
+    private function resolveWarehouseStockForProducts(int $warehouseId, array $productIds): array
     {
-        $map = [];
+        if (empty($productIds)) {
+            return ['map' => [], 'failed' => false];
+        }
 
-        $activeBatchIdsSub = DB::table('stock_batches')
-            ->where('warehouse_id', $warehouseId)
-            ->where('warehouse_receive_pending', false)
-            ->whereIn('status', [BatchStatus::Sorted->value, BatchStatus::Pending->value])
-            ->whereNull('deleted_at')
-            ->select('id');
-
-        $mvSub = DB::table('stock_movements')
-            ->whereIn('batch_id', $activeBatchIdsSub)
-            ->selectRaw(
-                'batch_id, '.
-                'SUM(CASE WHEN type = ? THEN quantity ELSE 0 END) as in_qty, '.
-                'SUM(CASE WHEN type = ? THEN quantity ELSE 0 END) as reversal_qty, '.
-                'SUM(CASE WHEN type = ? THEN quantity ELSE 0 END) as wastage_mv_qty, '.
-                'SUM(CASE WHEN type IN (?, ?, ?) THEN quantity ELSE 0 END) as write_off_qty',
-                [
-                    StockMovementType::In->value,
-                    StockMovementType::SaleReversal->value,
-                    StockMovementType::Wastage->value,
-                    StockMovementType::Out->value,
-                    StockMovementType::Sale->value,
-                    StockMovementType::Adjustment->value,
-                ]
-            )
-            ->groupBy('batch_id');
-
-        $sortedRows = DB::table('stock_batches as sb')
-            ->leftJoinSub($mvSub, 'sm', 'sm.batch_id', '=', 'sb.id')
-            ->where('sb.warehouse_id', $warehouseId)
-            ->where('sb.warehouse_receive_pending', false)
-            ->where('sb.status', BatchStatus::Sorted->value)
-            ->whereNull('sb.deleted_at')
-            ->select([
-                'sb.product_id',
-                'sb.purchase_grade',
-                'sb.total_kg',
-                DB::raw('COALESCE(sm.in_qty, 0) as in_qty'),
-                DB::raw('COALESCE(sm.reversal_qty, 0) as reversal_qty'),
-                DB::raw('(COALESCE(sm.write_off_qty, 0) + COALESCE(sm.wastage_mv_qty, 0)) as out_qty'),
-            ])
-            ->get();
-
-        foreach ($sortedRows as $row) {
-            $baseIn = (float) $row->in_qty > 0.0001
-                ? ((float) $row->in_qty + (float) $row->reversal_qty)
-                : ((float) $row->total_kg + (float) $row->reversal_qty);
-            $qty = max(0.0, $baseIn - (float) $row->out_qty);
-            if ($qty <= 0.0001) {
-                continue;
+        try {
+            $breakdowns = $this->stockLedgerService->availableLoadoutStockBreakdownsForProducts($productIds, $warehouseId);
+            $map = [];
+            foreach ($breakdowns as $pId => $grades) {
+                $map[(int) $pId] = [
+                    'A' => round((float) ($grades['A']['grade_stock'] ?? 0.0), 3),
+                    'B' => round((float) ($grades['B']['grade_stock'] ?? 0.0), 3),
+                    'C' => round((float) ($grades['C']['grade_stock'] ?? 0.0), 3),
+                    'U' => round((float) ($grades['U']['grade_stock'] ?? 0.0), 3),
+                ];
             }
-            $pId = (int) $row->product_id;
-            $g = $this->resolveBatchGrade($row->purchase_grade);
-            $map[$pId][$g] = round(($map[$pId][$g] ?? 0.0) + $qty, 3);
+
+            return ['map' => $map, 'failed' => false];
+        } catch (\Throwable $e) {
+            Log::warning('CreditNoteInventorySelector: failed to resolve warehouse stock', [
+                'warehouse_id' => $warehouseId,
+                'product_count' => count($productIds),
+                'error' => $e->getMessage(),
+            ]);
+
+            return ['map' => [], 'failed' => true];
         }
-
-        $wastageSub = DB::table('wastage_entries')
-            ->whereIn('batch_id', $activeBatchIdsSub)
-            ->selectRaw('batch_id, SUM(quantity) as wasted_qty')
-            ->groupBy('batch_id');
-
-        $pendingRows = DB::table('stock_batches as sb')
-            ->leftJoinSub($mvSub, 'sm', 'sm.batch_id', '=', 'sb.id')
-            ->leftJoinSub($wastageSub, 'we', 'we.batch_id', '=', 'sb.id')
-            ->where('sb.warehouse_id', $warehouseId)
-            ->where('sb.warehouse_receive_pending', false)
-            ->where('sb.status', BatchStatus::Pending->value)
-            ->where('sb.total_kg', '>', 0.0001)
-            ->whereNull('sb.deleted_at')
-            ->select([
-                'sb.id',
-                'sb.product_id',
-                'sb.purchase_grade',
-                'sb.total_kg',
-                'sb.received_at',
-                DB::raw('COALESCE(sm.write_off_qty, 0) as write_off_qty'),
-                DB::raw('COALESCE(sm.wastage_mv_qty, 0) as wastage_mv_qty'),
-                DB::raw('COALESCE(sm.reversal_qty, 0) as reversal_qty'),
-                DB::raw('COALESCE(we.wasted_qty, 0) as wasted_qty'),
-            ])
-            ->get()
-            ->filter(function (object $row): bool {
-                $wasted = max((float) $row->wasted_qty, (float) $row->wastage_mv_qty);
-                $netWriteOff = max(0.0, (float) $row->write_off_qty - (float) $row->reversal_qty);
-
-                return ((float) $row->total_kg - $wasted - $netWriteOff) > 0.0001;
-            })
-            ->values();
-
-        if ($pendingRows->isNotEmpty()) {
-            $pendingProductIds = $pendingRows->pluck('product_id')->unique()->values()->all();
-            $pendingDates = $pendingRows->map(fn (object $b): string => substr((string) $b->received_at, 0, 10))->unique()->values()->all();
-
-            $allocatedByProductDate = DB::table('shop_order_items')
-                ->join('shop_orders', 'shop_orders.id', '=', 'shop_order_items.shop_order_id')
-                ->whereIn('shop_order_items.product_id', $pendingProductIds)
-                ->whereIn(DB::raw('DATE(shop_orders.business_date)'), $pendingDates)
-                ->where('shop_orders.state', 'approved')
-                ->where('shop_order_items.sorting_status', 'allocated')
-                ->selectRaw('shop_order_items.product_id, DATE(shop_orders.business_date) as business_date, SUM(shop_order_items.approved_qty) as approved_qty')
-                ->groupBy('shop_order_items.product_id', DB::raw('DATE(shop_orders.business_date)'))
-                ->get()
-                ->mapWithKeys(fn ($row): array => [$row->product_id.'|'.$row->business_date => (float) $row->approved_qty]);
-
-            $allocatedConsumed = [];
-            foreach ($pendingRows->sortBy('id') as $row) {
-                $wasted = max((float) $row->wasted_qty, (float) $row->wastage_mv_qty);
-                $netWriteOff = max(0.0, (float) $row->write_off_qty - (float) $row->reversal_qty);
-                $physicalQty = max(0.0, (float) $row->total_kg - $wasted - $netWriteOff);
-
-                $rDate = substr((string) $row->received_at, 0, 10);
-                $key = $row->product_id.'|'.$rDate;
-                $remainingAlloc = max(0.0, (float) ($allocatedByProductDate[$key] ?? 0.0) - (float) ($allocatedConsumed[$key] ?? 0.0));
-                $alloc = min($physicalQty, $remainingAlloc);
-                $allocatedConsumed[$key] = (float) ($allocatedConsumed[$key] ?? 0.0) + $alloc;
-
-                $transferable = max(0.0, $physicalQty - $alloc);
-                if ($transferable <= 0.0001) {
-                    continue;
-                }
-
-                $pId = (int) $row->product_id;
-                $g = $this->resolveBatchGrade($row->purchase_grade);
-                $map[$pId][$g] = round(($map[$pId][$g] ?? 0.0) + $transferable, 3);
-            }
-        }
-
-        return $map;
-    }
-
-    private function resolveBatchGrade(?string $purchaseGrade): string
-    {
-        if ($purchaseGrade === null || trim($purchaseGrade) === '') {
-            return ProductGrade::Unsorted->value;
-        }
-
-        return ProductGrade::tryResolve($purchaseGrade)?->value ?? trim($purchaseGrade);
     }
 }

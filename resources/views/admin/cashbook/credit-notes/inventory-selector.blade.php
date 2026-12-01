@@ -22,7 +22,7 @@
          commitUrl: @js($commitUrl),
          cancelUrl: @js($cancelUrl),
      })"
-     x-init="init()">
+     @pageshow.window="onPageShow($event)">
 
     {{-- Top Context & Navigation Header --}}
     <div class="flex flex-col gap-3 rounded-2xl border border-slate-200/80 bg-white p-4 shadow-2xs sm:flex-row sm:items-center sm:justify-between">
@@ -152,15 +152,31 @@
 
     {{-- Error State --}}
     <div x-show="errorMessage !== ''" x-cloak
-         class="flex items-center justify-between rounded-2xl border border-rose-200 bg-rose-50 p-4 text-xs text-rose-800">
+         class="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-rose-200 bg-rose-50 p-4 text-xs text-rose-800">
         <div class="flex items-center gap-2 font-bold">
             <i data-lucide="alert-circle" class="h-4 w-4 text-rose-600"></i>
             <span x-text="errorMessage"></span>
         </div>
-        <button type="button" @click="fetchProducts()"
-                class="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-rose-700">
-            Retry
-        </button>
+        <div class="flex items-center gap-2">
+            <template x-if="returnUrl !== ''">
+                <a :href="returnUrl"
+                   class="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-bold text-white hover:bg-slate-800">
+                    Return to Credit Note
+                </a>
+            </template>
+            <template x-if="!sessionExpired">
+                <button type="button" @click="fetchProducts()"
+                        class="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-rose-700">
+                    Retry
+                </button>
+            </template>
+            <template x-if="sessionExpired && returnUrl === ''">
+                <button type="button" @click="window.location.reload()"
+                        class="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-rose-700">
+                    Refresh Page
+                </button>
+            </template>
+        </div>
     </div>
 
     {{-- Compact Product Table --}}
@@ -233,19 +249,22 @@
 
                     {{-- Rows --}}
                     <template x-for="item in items" :key="item.id">
-                        <tr @click="toggleRow(item.id)"
-                            @keydown.space.prevent="toggleRow(item.id)"
+                        <tr @click="!isAlreadyAdded(item.id) && toggleRow(item.id)"
+                            @keydown.space.prevent="!isAlreadyAdded(item.id) && toggleRow(item.id)"
                             tabindex="0"
-                            :class="isSelected(item.id)
-                                ? 'bg-emerald-50/80 hover:bg-emerald-50'
-                                : 'hover:bg-slate-50/80'"
-                            class="cursor-pointer transition-colors focus:outline-none focus:ring-2 focus:ring-inset focus:ring-emerald-500">
+                            :class="isAlreadyAdded(item.id)
+                                ? 'bg-slate-50/70 opacity-75 cursor-not-allowed'
+                                : (isSelected(item.id)
+                                    ? 'bg-emerald-50/80 hover:bg-emerald-50 cursor-pointer'
+                                    : 'hover:bg-slate-50/80 cursor-pointer')"
+                            class="transition-colors focus:outline-none focus:ring-2 focus:ring-inset focus:ring-emerald-500">
                             <td class="px-3 py-2 text-center" @click.stop>
                                 <input type="checkbox"
                                        :checked="isSelected(item.id)"
+                                       :disabled="isAlreadyAdded(item.id)"
                                        @change="setRowSelected(item.id, $event.target.checked)"
                                        :aria-label="'Select ' + item.name"
-                                       class="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500">
+                                       class="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 disabled:cursor-not-allowed disabled:opacity-50">
                             </td>
                             <td class="px-3 py-2 font-mono text-xs font-bold text-slate-800" x-text="item.sku || '—'"></td>
                             <td class="px-3 py-2">
@@ -257,9 +276,21 @@
                             </td>
                             <td class="px-3 py-2 text-slate-600" x-text="item.category_name"></td>
                             <td class="px-3 py-2 text-right font-mono" x-show="showStock" x-cloak>
-                                <span class="font-bold"
-                                      :class="(item.available_stock ?? 0) > 0 ? 'text-emerald-700' : 'text-rose-600'"
-                                      x-text="formatStock(item.available_stock, item.unit)"></span>
+                                <template x-if="item.stock_status === 'error' || item.available_stock === null">
+                                    <span class="inline-flex items-center gap-1 rounded-md bg-amber-50 px-2 py-0.5 text-[11px] font-bold text-amber-800 border border-amber-200">
+                                        Unavailable
+                                    </span>
+                                </template>
+                                <template x-if="item.stock_status !== 'error' && item.available_stock !== null">
+                                    <div>
+                                        <span class="font-bold"
+                                              :class="item.stock_status === 'in_stock' ? 'text-emerald-700' : 'text-rose-600'"
+                                              x-text="formatStock(item.available_stock, item.unit)"></span>
+                                        <div class="text-[10px] font-normal text-slate-500"
+                                             x-show="formatGradeBreakdown(item.grade_stock) !== ''"
+                                             x-text="formatGradeBreakdown(item.grade_stock)"></div>
+                                    </div>
+                                </template>
                             </td>
                             <td class="px-3 py-2 text-right">
                                 <div class="inline-flex items-center justify-end gap-1">
@@ -324,7 +355,7 @@
                     </button>
                 </form>
 
-                <form method="POST" action="{{ $commitUrl }}" @submit="onCommitSubmit()" class="inline">
+                <form method="POST" action="{{ $commitUrl }}" @submit="onCommitSubmit($event)" class="inline">
                     @csrf
                     <template x-for="id in selectedIds" :key="id">
                         <input type="hidden" name="product_ids[]" :value="id">
@@ -375,6 +406,8 @@
             isLoading: false,
             isSubmitting: false,
             errorMessage: '',
+            sessionExpired: false,
+            returnUrl: '',
             abortController: null,
 
             init() {
@@ -383,12 +416,22 @@
                     if (saved) {
                         const parsed = JSON.parse(saved);
                         if (Array.isArray(parsed)) {
-                            this.selectedIds = parsed.map(Number).filter(n => n > 0);
+                            const existingSet = new Set(this.existingProductIds);
+                            this.selectedIds = parsed
+                                .map(Number)
+                                .filter(n => n > 0 && !existingSet.has(n));
                         }
                     }
                 } catch (e) {}
 
                 this.fetchProducts();
+            },
+
+            onPageShow(event) {
+                if (event && event.persisted) {
+                    this.isSubmitting = false;
+                    this.fetchProducts();
+                }
             },
 
             persistSelection() {
@@ -397,7 +440,11 @@
                 } catch (e) {}
             },
 
-            onCommitSubmit() {
+            onCommitSubmit(event) {
+                if (this.isSubmitting || this.selectedIds.length === 0) {
+                    event?.preventDefault();
+                    return;
+                }
                 this.isSubmitting = true;
                 try {
                     sessionStorage.removeItem(storageKey);
@@ -450,6 +497,8 @@
 
                 this.isLoading = true;
                 this.errorMessage = '';
+                this.sessionExpired = false;
+                this.returnUrl = '';
 
                 try {
                     const url = new URL(this.productsUrl, window.location.origin);
@@ -476,15 +525,41 @@
                     });
 
                     if (!res.ok) {
-                        throw new Error(`Request failed (${res.status})`);
+                        let payload = null;
+                        try {
+                            payload = await res.json();
+                        } catch (_) {}
+
+                        if (res.status === 410) {
+                            this.sessionExpired = true;
+                            this.returnUrl = payload?.return_url || '';
+                            throw new Error(payload?.message || 'Inventory selector session expired. Please return to the credit note and open Add from Inventory again.');
+                        }
+                        if (res.status === 419) {
+                            this.sessionExpired = true;
+                            throw new Error('Your session has expired. Please refresh the page or sign in again.');
+                        }
+                        if (res.status === 403) {
+                            throw new Error('You do not have permission to view these inventory products.');
+                        }
+                        if (res.status === 422) {
+                            throw new Error(payload?.message || 'Invalid filter or selection parameters.');
+                        }
+                        if (res.status === 504) {
+                            throw new Error('The server timed out while loading inventory products. Please retry.');
+                        }
+                        throw new Error('Unexpected server error while loading inventory products. Please retry.');
                     }
 
                     const data = await res.json();
                     this.items = data.items || [];
                     this.pagination = data.pagination || this.pagination;
+                    if (data.stock_lookup_failed) {
+                        this.errorMessage = 'Live warehouse stock could not be verified right now. Stock values are marked as Unavailable.';
+                    }
                 } catch (err) {
                     if (err && err.name === 'AbortError') return;
-                    this.errorMessage = 'Failed to load inventory products. Please retry.';
+                    this.errorMessage = err?.message || 'Failed to load inventory products. Please retry.';
                 } finally {
                     this.isLoading = false;
                     this.$nextTick(() => window.lucide?.createIcons());
@@ -501,6 +576,9 @@
 
             setRowSelected(id, checked) {
                 const numId = Number(id);
+                if (this.isAlreadyAdded(numId)) {
+                    return;
+                }
                 if (checked) {
                     if (!this.selectedIds.includes(numId)) {
                         this.selectedIds.push(numId);
@@ -519,18 +597,22 @@
             },
 
             allPageSelected() {
-                if (this.items.length === 0) return false;
-                return this.items.every(it => this.isSelected(it.id));
+                const selectable = this.items.filter(it => !this.isAlreadyAdded(it.id));
+                if (selectable.length === 0) return false;
+                return selectable.every(it => this.isSelected(it.id));
             },
 
             somePageSelected() {
-                if (this.items.length === 0) return false;
-                const selectedOnPage = this.items.filter(it => this.isSelected(it.id)).length;
-                return selectedOnPage > 0 && selectedOnPage < this.items.length;
+                const selectable = this.items.filter(it => !this.isAlreadyAdded(it.id));
+                if (selectable.length === 0) return false;
+                const selectedOnPage = selectable.filter(it => this.isSelected(it.id)).length;
+                return selectedOnPage > 0 && selectedOnPage < selectable.length;
             },
 
             toggleSelectPage(checked) {
-                const pageIds = this.items.map(it => Number(it.id));
+                const pageIds = this.items
+                    .filter(it => !this.isAlreadyAdded(it.id))
+                    .map(it => Number(it.id));
                 if (checked) {
                     const merged = new Set([...this.selectedIds, ...pageIds]);
                     this.selectedIds = Array.from(merged);
@@ -555,6 +637,18 @@
             formatStock(val, unit) {
                 const num = parseFloat(val ?? 0);
                 return `${num.toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 3 })} ${unit || 'kg'}`;
+            },
+
+            formatGradeBreakdown(gradeStock) {
+                if (!gradeStock || typeof gradeStock !== 'object') return '';
+                const parts = [];
+                ['A', 'B', 'C', 'U'].forEach((g) => {
+                    const v = parseFloat(gradeStock[g] ?? 0);
+                    if (v > 0.0001) {
+                        parts.push(`${g}:${v.toLocaleString('en-IN', { maximumFractionDigits: 3 })}`);
+                    }
+                });
+                return parts.join(' · ');
             },
 
             totalLabel() {

@@ -76,6 +76,13 @@ class CreditNoteInventorySelectorController extends Controller
         $entry = $this->getActiveEntry($request, $user, $token);
 
         if ($entry === null) {
+            $restored = $this->getRestoredEntry($request, $user, $token);
+            if ($restored !== null && ! empty($restored['return_url'])) {
+                return redirect()
+                    ->to($this->appendSelectorToken((string) $restored['return_url'], $token))
+                    ->with('info', 'Inventory selection was already applied to your credit note.');
+            }
+
             return redirect()
                 ->route('admin.cashbook.index')
                 ->with('error', 'Inventory selector session expired. Please open Add from Inventory from the credit note form again.');
@@ -108,9 +115,20 @@ class CreditNoteInventorySelectorController extends Controller
         $entry = $this->getActiveEntry($request, $user, $token);
 
         if ($entry === null) {
+            $restored = $this->getRestoredEntry($request, $user, $token);
+            if ($restored !== null && ! empty($restored['return_url'])) {
+                return response()->json([
+                    'success' => false,
+                    'consumed' => true,
+                    'return_url' => $this->appendSelectorToken((string) $restored['return_url'], $token),
+                    'message' => 'This inventory selection has already been applied or cancelled.',
+                ], 410);
+            }
+
             return response()->json([
                 'success' => false,
-                'message' => 'Inventory selector session expired.',
+                'consumed' => false,
+                'message' => 'Inventory selector session expired. Please return to the credit note form and open Add from Inventory again.',
             ], 410);
         }
 
@@ -163,6 +181,11 @@ class CreditNoteInventorySelectorController extends Controller
         $entry = $this->getActiveEntry($request, $user, $token);
 
         if ($entry === null) {
+            $restored = $this->getRestoredEntry($request, $user, $token);
+            if ($restored !== null && ! empty($restored['return_url'])) {
+                return redirect()->to($this->appendSelectorToken((string) $restored['return_url'], $token));
+            }
+
             return redirect()
                 ->route('admin.cashbook.index')
                 ->with('error', 'Inventory selector session expired.');
@@ -176,12 +199,14 @@ class CreditNoteInventorySelectorController extends Controller
         $module = (string) $entry['module'];
         $context = (array) $entry['context'];
         $productIds = array_values(array_unique(array_map('intval', (array) $validated['product_ids'])));
+        $existingProductIds = array_values(array_unique(array_map('intval', (array) ($entry['existing_product_ids'] ?? []))));
 
         $addedLines = $this->selectorService->validateAndBuildAddedLines(
             user: $user,
             module: $module,
             context: $context,
             productIds: $productIds,
+            existingProductIds: $existingProductIds,
         );
 
         $formState = (array) $entry['form_state'];
@@ -191,6 +216,7 @@ class CreditNoteInventorySelectorController extends Controller
         $request->session()->put($restoreKey, [
             'user_id' => (int) $user->id,
             'module' => $module,
+            'return_url' => (string) $entry['return_url'],
             'form_state' => $formState,
             'added_count' => count($addedLines),
             'created_at' => now()->timestamp,
@@ -210,6 +236,11 @@ class CreditNoteInventorySelectorController extends Controller
         $entry = $this->getActiveEntry($request, $user, $token);
 
         if ($entry === null) {
+            $restored = $this->getRestoredEntry($request, $user, $token);
+            if ($restored !== null && ! empty($restored['return_url'])) {
+                return redirect()->to($this->appendSelectorToken((string) $restored['return_url'], $token));
+            }
+
             return redirect()
                 ->route('admin.cashbook.index')
                 ->with('error', 'Inventory selector session expired.');
@@ -219,6 +250,7 @@ class CreditNoteInventorySelectorController extends Controller
         $request->session()->put($restoreKey, [
             'user_id' => (int) $user->id,
             'module' => (string) $entry['module'],
+            'return_url' => (string) $entry['return_url'],
             'form_state' => (array) $entry['form_state'],
             'added_count' => 0,
             'created_at' => now()->timestamp,
@@ -325,6 +357,34 @@ class CreditNoteInventorySelectorController extends Controller
         }
 
         return $entry;
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    private function getRestoredEntry(Request $request, User $user, string $token): ?array
+    {
+        if (! Str::isUuid($token)) {
+            return null;
+        }
+
+        $data = $request->session()->get(self::SESSION_RESTORE_KEY.".{$user->id}.{$token}");
+        if (! is_array($data)) {
+            return null;
+        }
+
+        if ((int) ($data['user_id'] ?? 0) !== (int) $user->id) {
+            return null;
+        }
+
+        $createdAt = (int) ($data['created_at'] ?? 0);
+        if ((now()->timestamp - $createdAt) > self::TOKEN_TTL_SECONDS) {
+            $request->session()->forget(self::SESSION_RESTORE_KEY.".{$user->id}.{$token}");
+
+            return null;
+        }
+
+        return $data;
     }
 
     private function pruneExpiredEntries(Request $request, User $user): void

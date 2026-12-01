@@ -176,52 +176,57 @@ class Supplier extends Model
     {
         $supplierId = (int) $this->id;
 
-        $pivotIds = DB::table('product_supplier')
+        $unionQuery = DB::table('product_supplier')
             ->where('supplier_id', $supplierId)
-            ->pluck('product_id');
+            ->select('product_id');
 
-        $cartIds = DB::table('purchaser_cart_items')
-            ->join('purchaser_carts', 'purchaser_carts.id', '=', 'purchaser_cart_items.purchaser_cart_id')
-            ->where('purchaser_carts.supplier_id', $supplierId)
-            ->pluck('purchaser_cart_items.product_id');
+        $unionQuery->union(
+            DB::table('purchaser_cart_items')
+                ->join('purchaser_carts', 'purchaser_carts.id', '=', 'purchaser_cart_items.purchaser_cart_id')
+                ->where('purchaser_carts.supplier_id', $supplierId)
+                ->select('purchaser_cart_items.product_id')
+        );
 
-        $invoiceCartIds = DB::table('purchaser_cart_items')
-            ->join('purchase_invoices', 'purchase_invoices.purchaser_cart_id', '=', 'purchaser_cart_items.purchaser_cart_id')
-            ->where('purchase_invoices.supplier_id', $supplierId)
-            ->pluck('purchaser_cart_items.product_id');
+        $unionQuery->union(
+            DB::table('purchaser_cart_items')
+                ->join('purchase_invoices', 'purchase_invoices.purchaser_cart_id', '=', 'purchaser_cart_items.purchaser_cart_id')
+                ->where('purchase_invoices.supplier_id', $supplierId)
+                ->select('purchaser_cart_items.product_id')
+        );
 
-        $poGrnIds = DB::table('goods_received_items')
-            ->join('goods_received', 'goods_received.id', '=', 'goods_received_items.goods_received_id')
-            ->join('purchase_orders', 'purchase_orders.id', '=', 'goods_received.purchase_order_id')
-            ->where('purchase_orders.supplier_id', $supplierId)
-            ->pluck('goods_received_items.product_id');
+        $unionQuery->union(
+            DB::table('goods_received_items')
+                ->join('goods_received', 'goods_received.id', '=', 'goods_received_items.goods_received_id')
+                ->join('purchase_orders', 'purchase_orders.id', '=', 'goods_received.purchase_order_id')
+                ->where('purchase_orders.supplier_id', $supplierId)
+                ->select('goods_received_items.product_id')
+        );
 
-        $invGrnIds = DB::table('goods_received_items')
-            ->join('purchase_invoices', 'purchase_invoices.goods_received_id', '=', 'goods_received_items.goods_received_id')
-            ->where('purchase_invoices.supplier_id', $supplierId)
-            ->pluck('goods_received_items.product_id');
-
-        $merged = $pivotIds
-            ->merge($cartIds)
-            ->merge($invoiceCartIds)
-            ->merge($poGrnIds)
-            ->merge($invGrnIds);
+        $unionQuery->union(
+            DB::table('goods_received_items')
+                ->join('purchase_invoices', 'purchase_invoices.goods_received_id', '=', 'goods_received_items.goods_received_id')
+                ->where('purchase_invoices.supplier_id', $supplierId)
+                ->select('goods_received_items.product_id')
+        );
 
         if ($purchaseInvoiceId !== null) {
-            $singleInvCart = DB::table('purchaser_cart_items')
-                ->join('purchase_invoices', 'purchase_invoices.purchaser_cart_id', '=', 'purchaser_cart_items.purchaser_cart_id')
-                ->where('purchase_invoices.id', $purchaseInvoiceId)
-                ->pluck('purchaser_cart_items.product_id');
+            $unionQuery->union(
+                DB::table('purchaser_cart_items')
+                    ->join('purchase_invoices', 'purchase_invoices.purchaser_cart_id', '=', 'purchaser_cart_items.purchaser_cart_id')
+                    ->where('purchase_invoices.id', $purchaseInvoiceId)
+                    ->select('purchaser_cart_items.product_id')
+            );
 
-            $singleInvGrn = DB::table('goods_received_items')
-                ->join('purchase_invoices', 'purchase_invoices.goods_received_id', '=', 'goods_received_items.goods_received_id')
-                ->where('purchase_invoices.id', $purchaseInvoiceId)
-                ->pluck('goods_received_items.product_id');
-
-            $merged = $merged->merge($singleInvCart)->merge($singleInvGrn);
+            $unionQuery->union(
+                DB::table('goods_received_items')
+                    ->join('purchase_invoices', 'purchase_invoices.goods_received_id', '=', 'goods_received_items.goods_received_id')
+                    ->where('purchase_invoices.id', $purchaseInvoiceId)
+                    ->select('goods_received_items.product_id')
+            );
         }
 
-        return $merged
+        return $unionQuery
+            ->pluck('product_id')
             ->map(fn ($id) => (int) $id)
             ->filter()
             ->unique()
