@@ -40,6 +40,7 @@
         @include('inventory.stock.partials._summary_cards')
     </div>
 
+
     @php
         $stockTabQuery = request()->except(['page', 'warehouse_id', 'category', 'partial']);
     @endphp
@@ -177,8 +178,21 @@
                 @csrf
                 <input type="hidden" name="system_qty" id="stock-adjustment-system-qty">
                 <input type="hidden" name="business_date" id="stock-adjustment-business-date" value="{{ $date }}">
-                <input type="hidden" name="warehouse_id" id="stock-adjustment-warehouse-id">
-                <input type="hidden" name="grade" id="stock-adjustment-grade">
+                <label for="stock-adjustment-warehouse-id" class="block text-xs font-black text-slate-700">Warehouse (required)</label>
+                <select name="warehouse_id" id="stock-adjustment-warehouse-id" required class="h-11 w-full rounded-xl border border-slate-200 px-3 text-sm" onchange="closeStockAdjustmentModal(); window.location.href = stockIndexRoute + '?' + new URLSearchParams({date: document.getElementById('stock-adjustment-business-date').value, warehouse_id: this.value, non_zero: '0'});">
+                    <option value="">Select warehouse</option>
+                    @foreach ($warehouses as $warehouse)
+                        <option value="{{ $warehouse->id }}">{{ $warehouse->name }}</option>
+                    @endforeach
+                </select>
+                <label for="stock-adjustment-grade" class="block text-xs font-black text-slate-700">Grade (required)</label>
+                <select name="grade" id="stock-adjustment-grade" required onchange="refreshStockCountGrade()" class="h-11 w-full rounded-xl border border-slate-200 px-3 text-sm">
+                    <option value="U">Mixed (U) — not graded</option>
+                    <option value="A">Grade A</option>
+                    <option value="B">Grade B</option>
+                    <option value="C">Grade C</option>
+                    <option value="DMG">Damage</option>
+                </select>
                 <div class="rounded-2xl bg-slate-50 p-4">
                     <div class="flex items-center justify-between text-xs font-bold text-slate-500"><span>System quantity</span><span id="stock-adjustment-system-label" class="font-mono text-base font-black text-slate-950"></span></div>
                     <label for="stock-adjustment-counted-qty" id="stock-adjustment-counted-label" class="mt-4 block text-xs font-black text-slate-700">Physical quantity counted</label>
@@ -207,7 +221,20 @@
             wastage: ['Damaged or spoiled stock', 'Expired / unsellable stock', 'Handling or sorting loss', 'Missing stock after count', 'Other wastage'],
         };
 
-        function openStockAdjustmentModal(productKey, productName, systemQty, warehouseId, unit, grade = '') {
+        let stockCountGradeQuantities = {};
+        function refreshStockCountGrade() {
+            const grade = document.getElementById('stock-adjustment-grade').value;
+            const quantity = Number(stockCountGradeQuantities[grade] || 0);
+            const form = document.getElementById('stock-adjustment-form');
+            document.getElementById('stock-adjustment-system-qty').value = quantity.toFixed(3);
+            document.getElementById('stock-adjustment-system-label').textContent = quantity.toFixed(3) + ' ' + form.dataset.unit;
+            document.getElementById('stock-adjustment-counted-qty').value = quantity.toFixed(3);
+            updateStockAdjustmentPreview();
+        }
+        function openStockAdjustmentModal(productKey, productName, systemQty, warehouseId, unit, grade = 'U', gradeQuantities = {}) {
+            stockCountGradeQuantities = gradeQuantities;
+            grade = ['Unsorted', 'MIXED', ''].includes(grade) ? 'U' : grade;
+            document.querySelector('#stock-adjustment-form button[type="submit"]').disabled = !warehouseId;
             document.getElementById('stock-adjustment-title').textContent = productName + (grade ? ' (' + (['Unsorted', 'U', 'MIXED'].includes(grade) ? 'Mixed / Unsegregated' : 'Grade ' + grade) + ')' : '');
             document.getElementById('stock-adjustment-system-qty').value = systemQty.toFixed(3);
             document.getElementById('stock-adjustment-warehouse-id').value = warehouseId ?? '';
@@ -218,7 +245,7 @@
             document.getElementById('stock-adjustment-notes').value = '';
             document.getElementById('stock-adjustment-form').action = stockAdjustmentRoute.replace('PRODUCT_KEY', productKey);
             document.getElementById('stock-adjustment-form').dataset.unit = unit;
-            updateStockAdjustmentPreview();
+            refreshStockCountGrade();
             document.getElementById('stock-adjustment-modal').classList.remove('hidden');
             document.getElementById('stock-adjustment-modal').classList.add('flex');
             document.getElementById('stock-adjustment-counted-qty').focus();

@@ -40,10 +40,12 @@
                 {{ $context['module_label'] ?? 'Credit Note' }}
             </span>
 
-            <span class="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-bold text-emerald-800">
-                <i data-lucide="building-2" class="h-3.5 w-3.5 text-emerald-600"></i>
-                <span>{{ $context['context_label'] ?? '' }}</span>
-            </span>
+            @if ($module !== 'warehouse')
+                <span class="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-bold text-emerald-800">
+                    <i data-lucide="building-2" class="h-3.5 w-3.5 text-emerald-600"></i>
+                    <span>{{ $context['context_label'] ?? '' }}</span>
+                </span>
+            @endif
 
             @if (! empty($context['direction_label']))
                 <span class="inline-flex items-center rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-xs font-bold text-amber-900">
@@ -61,7 +63,7 @@
     <div class="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-2xs space-y-3">
         <div class="grid grid-cols-1 gap-3 md:grid-cols-12 md:items-center">
             {{-- Search --}}
-            <div class="relative md:col-span-5">
+            <div class="relative" :class="showStock ? 'md:col-span-4' : 'md:col-span-5'">
                 <i data-lucide="search" class="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400"></i>
                 <input type="text"
                        x-model="search"
@@ -79,7 +81,7 @@
             </div>
 
             {{-- Category Filter --}}
-            <div class="md:col-span-3">
+            <div :class="showStock ? 'md:col-span-2' : 'md:col-span-3'">
                 <select x-model="categoryId"
                         @change="onFilterChange()"
                         aria-label="Filter by category"
@@ -87,6 +89,18 @@
                     <option value="">All Categories</option>
                     @foreach ($categories as $cat)
                         <option value="{{ $cat['id'] }}">{{ $cat['name'] }}</option>
+                    @endforeach
+                </select>
+            </div>
+
+            <div class="md:col-span-2" x-show="showStock" x-cloak>
+                <select x-model="warehouseId"
+                        @change="onFilterChange()"
+                        aria-label="Filter by warehouse"
+                        class="h-9 w-full rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-800 focus:border-emerald-500 focus:outline-none">
+                    <option value="">All Warehouses</option>
+                    @foreach ($warehouses as $warehouse)
+                        <option value="{{ $warehouse->id }}">{{ $warehouse->name }}</option>
                     @endforeach
                 </select>
             </div>
@@ -217,20 +231,9 @@
                                 <span class="text-[10px]" x-text="sortIndicator('category')"></span>
                             </button>
                         </th>
-                        <th class="w-44 px-3 py-2.5">
-                            <button type="button" @click="toggleSort('warehouse')" class="inline-flex items-center gap-1 hover:text-slate-900">
-                                <span>Default Warehouse</span>
-                                <span class="text-[10px]" x-text="sortIndicator('warehouse')"></span>
-                            </button>
-                        </th>
                         <th class="w-44 px-3 py-2.5 text-right" x-show="showStock" x-cloak>
                             <button type="button" @click="toggleSort('stock')" class="inline-flex items-center gap-1 hover:text-slate-900">
-                                <span>
-                                    Available now
-                                    @if (! empty($context['warehouse_name']) && ($context['movement_direction'] ?? null) !== 'in')
-                                        in {{ $context['warehouse_name'] }}
-                                    @endif
-                                </span>
+                                <span>Available now</span>
                                 <span class="text-[10px]" x-text="sortIndicator('stock')"></span>
                             </button>
                         </th>
@@ -241,7 +244,7 @@
                     {{-- Loading State --}}
                     <template x-if="isLoading">
                         <tr>
-                            <td :colspan="showStock ? 8 : 7" class="px-4 py-10 text-center text-xs font-semibold text-slate-500">
+                            <td :colspan="showStock ? 7 : 6" class="px-4 py-10 text-center text-xs font-semibold text-slate-500">
                                 <i data-lucide="loader-2" class="mr-1.5 inline h-4 w-4 animate-spin text-emerald-600"></i>
                                 Loading inventory products...
                             </td>
@@ -251,9 +254,9 @@
                     {{-- Empty State --}}
                     <template x-if="!isLoading && items.length === 0">
                         <tr>
-                            <td :colspan="showStock ? 8 : 7" class="px-4 py-10 text-center text-xs text-slate-500">
+                            <td :colspan="showStock ? 7 : 6" class="px-4 py-10 text-center text-xs text-slate-500">
                                 <p class="font-bold text-slate-700">No matching products found.</p>
-                                <p class="mt-1 text-[11px] text-slate-400">Try clearing your search or category filter.</p>
+                                <p class="mt-1 text-[11px] text-slate-400">Try clearing your search or filters.</p>
                             </td>
                         </tr>
                     </template>
@@ -286,10 +289,6 @@
                                       x-text="item.unit"></span>
                             </td>
                             <td class="px-3 py-2 text-slate-600" x-text="item.category_name"></td>
-                            <td class="px-3 py-2">
-                                <span class="inline-flex rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-semibold text-slate-700"
-                                      x-text="item.warehouse_name || '—'"></span>
-                            </td>
                             <td class="px-3 py-2 text-right font-mono" x-show="showStock" x-cloak>
                                 <template x-if="item.stock_status === 'error' || item.available_stock === null">
                                     <span class="inline-flex items-center gap-1 rounded-md bg-amber-50 px-2 py-0.5 text-[11px] font-bold text-amber-800 border border-amber-200">
@@ -304,9 +303,6 @@
                                         <div class="text-[10px] font-normal text-slate-500"
                                              x-show="formatGradeBreakdown(item.grade_stock) !== ''"
                                              x-text="formatGradeBreakdown(item.grade_stock)"></div>
-                                        <div class="text-[10px] font-sans font-semibold text-emerald-700"
-                                             x-show="(item.warehouse_stocks || []).length > 0"
-                                             x-text="formatWarehouseStocks(item.warehouse_stocks, item.unit)"></div>
                                     </div>
                                 </template>
                             </td>
@@ -403,6 +399,7 @@
 
             search: '',
             categoryId: '',
+            warehouseId: '',
             stockFilter: 'all',
             selectedOnly: false,
             sortBy: 'sku',
@@ -502,7 +499,6 @@
                     name: 'Product Name',
                     unit: 'Unit',
                     category: 'Category',
-                    warehouse: 'Default Warehouse',
                     stock: 'Available now',
                 };
                 return `${labels[this.sortBy] || 'Product Code'} (${this.sortDir.toUpperCase()})`;
@@ -532,6 +528,9 @@
                     }
                     if (this.categoryId !== '') {
                         url.searchParams.set('category_id', String(this.categoryId));
+                    }
+                    if (this.warehouseId !== '') {
+                        url.searchParams.set('warehouse_id', this.warehouseId);
                     }
                     if (this.selectedOnly) {
                         url.searchParams.set('selected_only', '1');
@@ -664,17 +663,11 @@
                 ['A', 'B', 'C', 'U'].forEach((g) => {
                     const v = parseFloat(gradeStock[g] ?? 0);
                     if (v > 0.0001) {
-                        parts.push(`${g}:${v.toLocaleString('en-IN', { maximumFractionDigits: 3 })}`);
+                        const label = g === 'U' ? 'Mixed (U)' : `Grade ${g}`;
+                        parts.push(`${label}: ${v.toLocaleString('en-IN', { maximumFractionDigits: 3 })}`);
                     }
                 });
                 return parts.join(' · ');
-            },
-
-            formatWarehouseStocks(warehouseStocks, unit) {
-                if (!Array.isArray(warehouseStocks) || warehouseStocks.length === 0) return '';
-                return warehouseStocks
-                    .map(ws => `${ws.warehouse_name}: ${parseFloat(ws.stock || 0).toLocaleString('en-IN', { maximumFractionDigits: 3 })} ${unit || 'kg'}`)
-                    .join(' | ');
             },
 
             totalLabel() {

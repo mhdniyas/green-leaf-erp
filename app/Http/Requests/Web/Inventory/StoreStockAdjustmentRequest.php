@@ -12,7 +12,10 @@ class StoreStockAdjustmentRequest extends FormRequest
 {
     public function authorize(): bool
     {
-        return $this->user()?->can('inventory.stock.adjust') ?? false;
+        $user = $this->user();
+
+        return $user?->can('inventory.stock.adjust')
+            && ($user->isMainAdmin() || $user->hasRole('admin') || $user->canAccessWarehouse((int) $this->input('warehouse_id')));
     }
 
     protected function prepareForValidation(): void
@@ -33,9 +36,9 @@ class StoreStockAdjustmentRequest extends FormRequest
             'business_date' => ['required', 'date', 'before_or_equal:today'],
             'preset_reason' => ['nullable', 'string', 'max:255'],
             'notes' => ['nullable', 'string', 'max:1000'],
-            'warehouse_id' => ['nullable', 'integer', 'exists:warehouses,id'],
+            'warehouse_id' => ['required', 'integer', 'exists:warehouses,id'],
             'grade' => [
-                'nullable',
+                'required',
                 'string',
                 'max:20',
                 function (string $attribute, mixed $value, Closure $fail): void {

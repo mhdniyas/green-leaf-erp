@@ -103,9 +103,14 @@ class CreditNoteInventorySelectorService
         $page = max(1, (int) ($filters['page'] ?? 1));
 
         $showStock = (bool) ($context['show_stock'] ?? false);
-        $stockWarehouseId = ($context['movement_direction'] ?? null) === 'in'
-            ? null
-            : ($context['warehouse_id'] ?? null);
+        $stockWarehouseId = isset($filters['warehouse_id']) ? (int) $filters['warehouse_id'] : null;
+        if ($stockWarehouseId !== null) {
+            abort_unless(
+                $showStock && $this->catalogWarehousesQuery($user)->whereKey($stockWarehouseId)->exists(),
+                403,
+                'Unauthorized warehouse filter.'
+            );
+        }
 
         $sortBy = (string) ($filters['sort_by'] ?? 'sku');
         if (! in_array($sortBy, self::ALLOWED_SORT_COLUMNS, true)) {
@@ -884,7 +889,7 @@ class CreditNoteInventorySelectorService
     }
 
     /**
-     * Resolve stock availability in the selected warehouse or across authorized warehouses for stock in.
+     * Resolve stock availability in the filtered warehouse or across authorized warehouses.
      *
      * @param  list<int>  $productIds
      * @return array{
@@ -900,14 +905,8 @@ class CreditNoteInventorySelectorService
         }
 
         try {
-            $warehouseQuery = Warehouse::query()->where('is_active', true);
-            if ($warehouseId !== null) {
-                $warehouseQuery->whereKey($warehouseId);
-            } elseif (! $user->isMainAdmin() && ! $user->hasRole('admin') && ! $user->hasAllWarehouseAccess()) {
-                $warehouseQuery->whereIn('id', $user->warehouses()->pluck('warehouses.id'));
-            }
-
-            $warehouses = $warehouseQuery
+            $warehouses = $this->catalogWarehousesQuery($user)
+                ->when($warehouseId !== null, fn (Builder $query) => $query->whereKey($warehouseId))
                 ->orderBy('id')
                 ->get(['id', 'name']);
 
@@ -951,6 +950,23 @@ class CreditNoteInventorySelectorService
 
             return ['map' => [], 'by_warehouse' => [], 'failed' => true];
         }
+    }
+
+    /** @return Collection<int, Warehouse> */
+    public function getFilterWarehouses(User $user): Collection
+    {
+        return $this->catalogWarehousesQuery($user)->orderBy('name')->get(['id', 'name']);
+    }
+
+    /** @return Builder<Warehouse> */
+    private function catalogWarehousesQuery(User $user): Builder
+    {
+        $query = Warehouse::query()->where('is_active', true);
+        if (! $user->isMainAdmin() && ! $user->hasRole('admin') && ! $user->hasAllWarehouseAccess()) {
+            $query->whereIn('id', $user->warehouses()->select('warehouses.id')->toBase());
+        }
+
+        return $query;
     }
 
     /**

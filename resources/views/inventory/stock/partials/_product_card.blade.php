@@ -4,6 +4,7 @@
     $productImage = $firstEntry->product_image;
     $productRouteKey = $firstEntry->product_route_key;
     $productUnit = $firstEntry->product_unit ?: 'kg';
+    $gradeQuantities = $grades->mapWithKeys(fn ($entry) => [(\App\Enums\Inventory\ProductGrade::tryResolve($entry->grade)?->value ?? $entry->grade) => (float) $entry->current_stock])->all();
     $totalStock = $grades->sum(fn ($e) => (float) $e->current_stock);
     $sortedStock = (float) $grades->reject(fn ($e) => in_array($e->grade, ['Unsorted', 'U'], true))->sum('current_stock');
     $unsortedStock = (float) $grades->filter(fn ($e) => in_array($e->grade, ['Unsorted', 'U'], true))->sum('current_stock');
@@ -192,7 +193,7 @@
             @can('inventory.stock.adjust')
                 <button
                     type="button"
-                    onclick="openStockAdjustmentModal('{{ $productRouteKey }}', @js($productName), {{ number_format($totalStock, 3, '.', '') }}, {{ $selectedWarehouseId ? $selectedWarehouseId : 'null' }}, @js($productUnit))"
+                    onclick="openStockAdjustmentModal('{{ $productRouteKey }}', @js($productName), {{ number_format($totalStock, 3, '.', '') }}, {{ $selectedWarehouseId ? $selectedWarehouseId : 'null' }}, @js($productUnit), 'U', @js($gradeQuantities))"
                     class="absolute bottom-2.5 left-2.5 rounded-xl bg-white/95 px-2.5 py-1 text-[10px] font-black text-slate-700 shadow-sm ring-1 ring-slate-900/10 backdrop-blur-sm transition hover:bg-brand-600 hover:text-white focus:outline-none focus:ring-2 focus:ring-brand-500"
                 >
                     Update Qty
@@ -253,7 +254,7 @@
                             @can('inventory.stock.adjust')
                                 <button
                                     type="button"
-                                    onclick="event.stopPropagation(); openStockAdjustmentModal('{{ $productRouteKey }}', @js($productName), {{ number_format($entryQty, 3, '.', '') }}, {{ $selectedWarehouseId ? $selectedWarehouseId : 'null' }}, @js($productUnit), '{{ $entry->grade }}')"
+                                    onclick="event.stopPropagation(); openStockAdjustmentModal('{{ $productRouteKey }}', @js($productName), {{ number_format($entryQty, 3, '.', '') }}, {{ $selectedWarehouseId ? $selectedWarehouseId : 'null' }}, @js($productUnit), '{{ $entry->grade }}', @js($gradeQuantities))"
                                     class="rounded px-1 text-[9px] font-bold text-slate-500 hover:bg-white hover:text-slate-900 transition shadow-2xs"
                                     title="Update {{ $gradeLabel }} Qty"
                                 >

@@ -8,6 +8,7 @@ use App\Enums\Inventory\BatchStatus;
 use App\Enums\Inventory\ProductGrade;
 use App\Enums\Inventory\StockMovementType;
 use App\Enums\Inventory\WastageReason;
+use App\Models\InventoryEmptyProcess;
 use App\Models\Product;
 use App\Models\StockAdjustment;
 use App\Models\StockBatch;
@@ -29,16 +30,26 @@ class StockAdjustmentService
     public function reconcile(Product $product, float $submittedSystemQty, float $countedQty, string $businessDate, string $notes, int $userId, ?int $warehouseId = null, ?string $grade = null): ?StockAdjustment
     {
         return DB::transaction(function () use ($product, $submittedSystemQty, $countedQty, $businessDate, $notes, $userId, $warehouseId, $grade): ?StockAdjustment {
+            if ($warehouseId === null || ! Warehouse::query()->active()->whereKey($warehouseId)->lockForUpdate()->first()) {
+                throw ValidationException::withMessages(['warehouse_id' => 'Select an active warehouse before counting stock.']);
+            }
+            if (InventoryEmptyProcess::query()->whereIn('status', ['pending', 'running'])->exists()) {
+                throw ValidationException::withMessages(['counted_qty' => 'Wait for the inventory reset to finish before entering counts.']);
+            }
+            Product::query()->whereKey($product->id)->lockForUpdate()->firstOrFail();
             StockBatch::query()->where('product_id', $product->id)->when($warehouseId !== null, fn ($query) => $query->where('warehouse_id', $warehouseId))->lockForUpdate()->get(['id']);
 
             $gradeEnum = ProductGrade::tryResolve($grade);
+            if ($gradeEnum === null) {
+                throw ValidationException::withMessages(['grade' => 'Choose a grade or Mixed (U) for ungraded stock.']);
+            }
             $normalizedGrade = $gradeEnum?->value;
 
             $systemQty = $gradeEnum !== null
                 ? $this->stockMovements->stockForProductAndGrade($product->id, $gradeEnum, $warehouseId, $businessDate)
                 : $this->stockMovements->currentStockForProduct($product->id, $warehouseId, $businessDate);
 
-            if (abs($systemQty - $submittedSystemQty) > 0.01) {
+            if (abs($systemQty - $submittedSystemQty) > 0.0005) {
                 throw ValidationException::withMessages(['counted_qty' => 'Stock changed while you were counting. Refresh the page and try again.']);
             }
 
@@ -61,29 +72,46 @@ class StockAdjustmentService
                 'notes' => trim($notes),
             ]);
 
+            if ($variance < 0 && $warehouseId !== null && $gradeEnum !== null && $gradeEnum !== ProductGrade::Damage) {
+                $this->ledger->recordWarehouseCreditOut(
+                    productId: $product->id,
+                    warehouseId: $warehouseId,
+                    grade: $gradeEnum,
+                    baseQuantity: abs($variance),
+                    userId: $userId,
+                    notes: 'Physical count adjustment #'.$adjustment->id.': '.trim($notes),
+                );
+
+                return $adjustment;
+            }
+
             $latestBatch = StockBatch::query()->where('product_id', $product->id)
                 ->when($warehouseId !== null, fn ($query) => $query->where('warehouse_id', $warehouseId))
                 ->latest('received_at')
                 ->latest('id')
                 ->first();
 
-            if (! $latestBatch) {
+            if ($variance > 0 || ! $latestBatch) {
                 $latestBatch = StockBatch::query()->create([
                     'product_id' => $product->id,
                     'warehouse_id' => $warehouseId ?? $product->default_warehouse_id,
                     'created_by' => $userId,
+                    'purchase_grade' => $normalizedGrade ?? ProductGrade::Unsorted->value,
+                    'grading_mode' => 'fixed_purchase_grade',
                     'reference' => 'ADJ-'.now()->format('YmdHis').'-'.$product->id.'-'.$adjustment->id,
                     'received_at' => $businessDate,
                     'total_kg' => abs($variance),
-                    'cost_per_kg' => 0.0,
+                    'cost_per_kg' => (float) ($latestBatch?->cost_per_kg ?? 0.0),
                     'status' => BatchStatus::Sorted->value,
                     'warehouse_receive_pending' => false,
+                    'warehouse_confirmed_at' => now(),
+                    'warehouse_confirmed_by' => $userId,
                     'sorted_at' => now(),
                     'notes' => 'Stock reconciliation baseline #'.$adjustment->id,
                 ]);
             }
 
-            $movementGrade = $normalizedGrade ?? ProductGrade::GradeA->value;
+            $movementGrade = $normalizedGrade ?? ProductGrade::Unsorted->value;
             StockMovement::query()->create([
                 'product_id' => $product->id,
                 'batch_id' => $latestBatch->id,
@@ -223,6 +251,7 @@ class StockAdjustmentService
     public function emptyWarehouse(Warehouse $warehouse, string $businessDate, int $userId): int
     {
         return DB::transaction(function () use ($warehouse, $businessDate, $userId): int {
+            Warehouse::query()->whereKey($warehouse->id)->lockForUpdate()->firstOrFail();
             $positiveTypes = [StockMovementType::In->value, StockMovementType::SaleReversal->value];
             $negativeTypes = [StockMovementType::Out->value, StockMovementType::Wastage->value, StockMovementType::Sale->value, StockMovementType::Adjustment->value];
             $lots = StockMovement::query()

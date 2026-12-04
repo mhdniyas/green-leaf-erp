@@ -383,6 +383,8 @@ Route::middleware('auth')->group(function () {
             Route::resource('categories', CategoryController::class);
 
             // Stock levels
+            Route::post('stock/warehouses/{warehouse}/empty', [StockAdjustmentController::class, 'emptyWarehouse'])
+                ->middleware('can:inventory.stock.adjust')->name('stock.warehouses.empty');
             Route::get('stock', [StockController::class, 'index'])->name('stock.index');
             Route::get('stock/export/csv', [StockController::class, 'exportCsv'])->name('stock.export.csv');
             Route::get('stock/export/excel', [StockController::class, 'exportExcel'])->name('stock.export.excel');

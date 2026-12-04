@@ -254,7 +254,7 @@ class CreditNoteInventorySelectorTest extends TestCase
         $this->assertSame('Keep me intact', $restoredCancel['form_state']['notes']);
     }
 
-    public function test_warehouse_credit_note_stock_uses_selected_warehouse_for_display_sort_and_filter(): void
+    public function test_catalog_warehouse_filter_scopes_stock_without_changing_the_credit_note(): void
     {
         $this->withoutVite();
         $this->travelTo(now()->setDate(2026, 12, 4)->setTime(10, 0));
@@ -333,13 +333,19 @@ class CreditNoteInventorySelectorTest extends TestCase
         )->assertOk();
 
         $token = $prepare->json('token');
+        $productsUrl = route('admin.cashbook.credit-notes.inventory-selector.products', ['token' => $token]);
 
-        // All eligible includes zero-stock product in Warehouse A
-        $allRes = $this->actingAs($this->admin)->getJson(
-            route('admin.cashbook.credit-notes.inventory-selector.products', ['token' => $token])
-        )->assertOk();
+        $this->get(route('admin.cashbook.credit-notes.inventory-selector.show', ['token' => $token]))
+            ->assertOk()
+            ->assertSee('Filter by warehouse')
+            ->assertDontSee('Warehouse: '.$this->warehouseA->name)
+            ->assertDontSee('Default Warehouse');
 
-        $items = collect($allRes->json('items'))->keyBy('id');
+        $all = $this->getJson($productsUrl)->assertOk();
+        $this->assertEquals(99.0, collect($all->json('items'))->keyBy('id')[$zeroStock->id]['available_stock']);
+
+        $filtered = $this->getJson($productsUrl.'?warehouse_id='.$this->warehouseA->id)->assertOk();
+        $items = collect($filtered->json('items'))->keyBy('id');
         $this->assertEquals(35.0, (float) $items[$inStock->id]['available_stock']);
         $this->assertSame($this->warehouseA->name, $items[$inStock->id]['warehouse_stocks'][0]['warehouse_name']);
 
@@ -348,6 +354,7 @@ class CreditNoteInventorySelectorTest extends TestCase
 
         $sorted = $this->getJson(route('admin.cashbook.credit-notes.inventory-selector.products', [
             'token' => $token,
+            'warehouse_id' => $this->warehouseA->id,
             'sort_by' => 'stock',
             'sort_dir' => 'desc',
         ]))->assertOk();
@@ -356,6 +363,7 @@ class CreditNoteInventorySelectorTest extends TestCase
         $inStockRes = $this->actingAs($this->admin)->getJson(
             route('admin.cashbook.credit-notes.inventory-selector.products', [
                 'token' => $token,
+                'warehouse_id' => $this->warehouseA->id,
                 'stock_filter' => 'in_stock',
             ])
         )->assertOk();
@@ -369,6 +377,19 @@ class CreditNoteInventorySelectorTest extends TestCase
         $this->assertEquals(25.0, $reportStock[$inStock->id]->sum('current_stock'));
         $this->assertFalse($reportStock->has($zeroStock->id));
 
+        $this->getJson($productsUrl.'?warehouse_id='.$this->warehouseB->id.'&stock_filter=in_stock')
+            ->assertOk()
+            ->assertJsonCount(1, 'items')
+            ->assertJsonPath('items.0.id', $zeroStock->id)
+            ->assertJsonPath('items.0.available_stock', 99);
+
+        $this->post(route('admin.cashbook.credit-notes.inventory-selector.commit', ['token' => $token]), [
+            'product_ids' => [$zeroStock->id],
+            'warehouse_id' => $this->warehouseB->id,
+        ])->assertRedirect();
+        $form = session("credit_note_inventory_restore.{$this->admin->id}.{$token}.form_state");
+        $this->assertSame($this->warehouseA->id, $form['warehouse_id']);
+        $this->assertEquals(0.0, $form['rows'][0]['available_qty']);
         $this->assertSame(3, StockMovement::count());
     }
 
@@ -466,6 +487,10 @@ class CreditNoteInventorySelectorTest extends TestCase
             ->assertJsonPath('items.0.available_stock', 10)
             ->assertJsonPath('items.0.grade_stock.B', 10)
             ->assertJsonPath('items.0.warehouse_stocks.0.warehouse_id', $this->warehouseA->id);
+        $this->getJson(route('admin.cashbook.credit-notes.inventory-selector.products', [
+            'token' => $token,
+            'warehouse_id' => $this->warehouseB->id,
+        ]))->assertForbidden();
     }
 
     public function test_cross_user_token_isolation_and_finalized_credit_note_protection(): void

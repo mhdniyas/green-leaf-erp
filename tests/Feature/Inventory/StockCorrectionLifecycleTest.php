@@ -143,6 +143,7 @@ class StockCorrectionLifecycleTest extends TestCase
         // Step 1: Manually set current stock to 100 kg
         Carbon::setTestNow('2026-10-15 10:00:00');
         $response = $this->post(route('inventory.stock.adjustments.store', $this->product), [
+            'grade' => 'A',
             'system_qty' => $initialStock,
             'counted_qty' => 100.0,
             'business_date' => $businessDate,
@@ -193,6 +194,7 @@ class StockCorrectionLifecycleTest extends TestCase
         // Step 7: Manually correct stock to 90 kg -> 90 kg
         Carbon::setTestNow('2026-10-15 10:30:00');
         $this->post(route('inventory.stock.adjustments.store', $this->product), [
+            'grade' => 'A',
             'system_qty' => $stockStep6,
             'counted_qty' => 90.0,
             'business_date' => $businessDate,
@@ -235,6 +237,7 @@ class StockCorrectionLifecycleTest extends TestCase
 
         // Warehouse 1 correction to 100 kg
         $this->post(route('inventory.stock.adjustments.store', $this->product), [
+            'grade' => 'A',
             'system_qty' => 0.0,
             'counted_qty' => 100.0,
             'business_date' => $businessDate,
@@ -244,6 +247,7 @@ class StockCorrectionLifecycleTest extends TestCase
 
         // Warehouse 2 correction to 50 kg
         $this->post(route('inventory.stock.adjustments.store', $this->product), [
+            'grade' => 'A',
             'system_qty' => 0.0,
             'counted_qty' => 50.0,
             'business_date' => $businessDate,
@@ -309,7 +313,7 @@ class StockCorrectionLifecycleTest extends TestCase
 
         // Receive 50 kg Unsorted advance batch
         Carbon::setTestNow('2026-10-15 10:00:00');
-        $this->createAndConfirmAdvanceGrn(50.0, $businessDate);
+        $this->createAndConfirmAdvanceGrn(50.0, $businessDate, 'U');
 
         $this->assertEquals(60.0, $this->stockRepo->stockForProductAndGrade($this->product->id, ProductGrade::GradeA));
         $this->assertEquals(40.0, $this->stockRepo->stockForProductAndGrade($this->product->id, ProductGrade::GradeB));
@@ -341,6 +345,7 @@ class StockCorrectionLifecycleTest extends TestCase
         Carbon::setTestNow('2026-10-15 09:00:00');
 
         $this->post(route('inventory.stock.adjustments.store', $this->product), [
+            'grade' => 'A',
             'system_qty' => 0.0,
             'counted_qty' => 100.0,
             'business_date' => $businessDate,
@@ -351,6 +356,7 @@ class StockCorrectionLifecycleTest extends TestCase
 
         // Submitting same count when system stock is now 100.0 creates no duplicate adjustment
         $this->post(route('inventory.stock.adjustments.store', $this->product), [
+            'grade' => 'A',
             'system_qty' => 100.0,
             'counted_qty' => 100.0,
             'business_date' => $businessDate,
@@ -380,6 +386,7 @@ class StockCorrectionLifecycleTest extends TestCase
 
         // On Oct 15: stock adjusted to 100 kg
         $response = $this->post(route('inventory.stock.adjustments.store', $this->product), [
+            'grade' => 'A',
             'system_qty' => 40.0,
             'counted_qty' => 100.0,
             'business_date' => '2026-10-15',
@@ -402,7 +409,7 @@ class StockCorrectionLifecycleTest extends TestCase
         Carbon::setTestNow('2026-10-15 09:00:00');
 
         // Initial unsorted stock: 100 kg
-        $this->createAndConfirmAdvanceGrn(100.0, $businessDate);
+        $this->createAndConfirmAdvanceGrn(100.0, $businessDate, 'U');
         $this->assertEquals(100.0, $this->stockRepo->stockForProductAndGrade($this->product->id, ProductGrade::Unsorted, $this->warehouse->id, $businessDate));
 
         // 1. Submit adjustment using legacy 'Unsorted' string
@@ -554,7 +561,7 @@ class StockCorrectionLifecycleTest extends TestCase
         $this->assertEquals(120.0, $this->stockRepo->currentStockForProduct($this->product->id, $this->warehouse->id, $businessDate));
     }
 
-    private function createAndConfirmAdvanceGrn(float $quantity, string $date): GoodsReceived
+    private function createAndConfirmAdvanceGrn(float $quantity, string $date, string $grade = 'A'): GoodsReceived
     {
         $grn = GoodsReceived::factory()->create([
             'warehouse_id' => $this->warehouse->id,
@@ -570,12 +577,13 @@ class StockCorrectionLifecycleTest extends TestCase
             'product_id' => $this->product->id,
             'received_qty' => $quantity,
             'received_unit' => 'kg',
-            'grade' => 'A',
+            'grade' => $grade,
         ]);
 
         $batch = StockBatch::factory()->create([
             'product_id' => $this->product->id,
             'warehouse_id' => $this->warehouse->id,
+            'purchase_grade' => $grade,
             'status' => BatchStatus::Pending,
             'warehouse_receive_pending' => false,
             'total_kg' => $quantity,

@@ -1,3 +1,15 @@
+    @if ($selectedWarehouseId && auth()->user()?->hasRole('admin'))
+        <form method="POST" action="{{ route('inventory.stock.warehouses.empty', $selectedWarehouseId) }}" class="mb-4 flex flex-wrap items-end gap-3 rounded-xl border border-slate-200 bg-white p-4"
+              onsubmit="return confirm('Reset this warehouse to zero before entering the physical counts?');">
+            @csrf
+            <input type="hidden" name="business_date" value="{{ $date }}">
+            <label class="text-xs font-bold">
+                Enter {{ \Carbon\Carbon::parse($date)->format('dmy') }} to reset this warehouse
+                <input name="confirmation_code" required maxlength="6" class="ml-2 rounded-lg border border-slate-200 px-3 py-2">
+            </label>
+            <button type="submit" class="rounded-lg bg-rose-700 px-3 py-2 text-xs font-bold text-white">Empty selected warehouse</button>
+        </form>
+    @endif
 <div class="mb-3 flex items-center justify-between text-xs font-bold text-slate-500">
     <span>
         Stock as of {{ \Carbon\Carbon::parse($date)->format('d M Y') }} ·

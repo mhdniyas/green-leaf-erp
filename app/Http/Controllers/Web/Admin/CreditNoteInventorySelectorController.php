@@ -99,6 +99,7 @@ class CreditNoteInventorySelectorController extends Controller
             'module' => (string) $entry['module'],
             'context' => $context,
             'categories' => $this->selectorService->getFilterCategories(),
+            'warehouses' => $context['show_stock'] ? $this->selectorService->getFilterWarehouses($user) : collect(),
             'existingProductIds' => array_values(array_map('intval', (array) ($entry['existing_product_ids'] ?? []))),
             'productsUrl' => route('admin.cashbook.credit-notes.inventory-selector.products', ['token' => $token]),
             'commitUrl' => route('admin.cashbook.credit-notes.inventory-selector.commit', ['token' => $token]),
@@ -135,6 +136,7 @@ class CreditNoteInventorySelectorController extends Controller
         $validated = $request->validate([
             'q' => ['nullable', 'string', 'max:100'],
             'category_id' => ['nullable', 'integer', 'min:1'],
+            'warehouse_id' => ['nullable', 'integer', 'min:1'],
             'stock_filter' => ['nullable', 'string', Rule::in(['all', 'in_stock'])],
             'sort_by' => ['nullable', 'string', Rule::in(CreditNoteInventorySelectorService::ALLOWED_SORT_COLUMNS)],
             'sort_dir' => ['nullable', 'string', Rule::in(['asc', 'desc'])],
@@ -159,6 +161,7 @@ class CreditNoteInventorySelectorController extends Controller
             filters: [
                 'q' => $validated['q'] ?? '',
                 'category_id' => $validated['category_id'] ?? null,
+                'warehouse_id' => $validated['warehouse_id'] ?? null,
                 'stock_filter' => $validated['stock_filter'] ?? 'all',
                 'sort_by' => $validated['sort_by'] ?? 'sku',
                 'sort_dir' => $validated['sort_dir'] ?? 'asc',

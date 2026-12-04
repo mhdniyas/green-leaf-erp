@@ -72,6 +72,7 @@ class CompleteInventoryLifecycleVerificationTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
+        $this->travelTo(Carbon::parse('2026-10-28 08:00:00'));
         $this->seed(RolePermissionSeeder::class);
 
         $this->admin = User::factory()->create();
