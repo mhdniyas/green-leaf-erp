@@ -618,11 +618,48 @@ class GoodsReceivedService
                                 ->first();
 
                             if ($inMovement) {
-                                $inMovement->update([
-                                    'quantity' => $newBatchTotal,
-                                    'product_id' => $productId,
-                                    'grade' => $resolvedGrade,
-                                ]);
+                                $existingGrade = ProductGrade::tryResolve($inMovement->grade?->value ?? (string) $inMovement->grade)?->value ?? $resolvedGrade;
+                                if ($existingGrade !== $resolvedGrade) {
+                                    $netExisting = round(max(0.0, (float) $batch->stockMovements()->where('grade', $existingGrade)->whereIn('type', [StockMovementType::In->value, StockMovementType::SaleReversal->value])->sum('quantity') - (float) $batch->stockMovements()->where('grade', $existingGrade)->whereIn('type', [StockMovementType::Out->value, StockMovementType::Sale->value, StockMovementType::Wastage->value, StockMovementType::Adjustment->value])->sum('quantity')), 3);
+                                    if ($netExisting > 0.0001) {
+                                        StockMovement::query()->create([
+                                            'batch_id' => $batch->id,
+                                            'type' => StockMovementType::Out->value,
+                                            'grade' => $existingGrade,
+                                            'product_id' => $inMovement->product_id,
+                                            'warehouse_id' => $grn->warehouse_id,
+                                            'created_by' => $userId,
+                                            'quantity' => $netExisting,
+                                            'cost_per_unit' => $batch->cost_per_kg,
+                                            'notes' => "Reclassified advance receipt {$grn->grn_number} from {$existingGrade} to {$resolvedGrade}",
+                                        ]);
+                                    }
+                                    if ($newBatchTotal > 0.0001) {
+                                        StockMovement::query()->create([
+                                            'batch_id' => $batch->id,
+                                            'type' => StockMovementType::In->value,
+                                            'grade' => $resolvedGrade,
+                                            'product_id' => $productId,
+                                            'warehouse_id' => $grn->warehouse_id,
+                                            'created_by' => $userId,
+                                            'quantity' => $newBatchTotal,
+                                            'cost_per_unit' => $batch->cost_per_kg,
+                                            'notes' => "Fixed Grade {$resolvedGrade} advance receipt from {$grn->grn_number}",
+                                        ]);
+                                    }
+                                } elseif (abs($difference) > 0.0001) {
+                                    StockMovement::query()->create([
+                                        'batch_id' => $batch->id,
+                                        'type' => $difference > 0 ? StockMovementType::In->value : StockMovementType::Out->value,
+                                        'grade' => $resolvedGrade,
+                                        'product_id' => $productId,
+                                        'warehouse_id' => $grn->warehouse_id,
+                                        'created_by' => $userId,
+                                        'quantity' => round(abs($difference), 3),
+                                        'cost_per_unit' => $batch->cost_per_kg,
+                                        'notes' => "Adjusted advance receipt {$grn->grn_number}",
+                                    ]);
+                                }
                             } else {
                                 StockMovement::query()->create([
                                     'batch_id' => $batch->id,
@@ -637,10 +674,54 @@ class GoodsReceivedService
                                 ]);
                             }
                         } else {
-                            StockMovement::query()
+                            // Compensate any fixed-grade IN movement into Unsorted if grading mode switched back to sort_required
+                            $priorIn = StockMovement::query()
                                 ->where('batch_id', $batch->id)
                                 ->where('type', StockMovementType::In->value)
-                                ->delete();
+                                ->first();
+
+                            if ($priorIn && ($priorIn->grade?->value ?? (string) $priorIn->grade) !== $resolvedGrade) {
+                                $oldGrade = $priorIn->grade?->value ?? (string) $priorIn->grade;
+                                $netOld = round(max(0.0, (float) $batch->stockMovements()->where('grade', $oldGrade)->whereIn('type', [StockMovementType::In->value, StockMovementType::SaleReversal->value])->sum('quantity') - (float) $batch->stockMovements()->where('grade', $oldGrade)->whereIn('type', [StockMovementType::Out->value, StockMovementType::Sale->value, StockMovementType::Wastage->value, StockMovementType::Adjustment->value])->sum('quantity')), 3);
+                                if ($netOld > 0.0001) {
+                                    StockMovement::query()->create([
+                                        'batch_id' => $batch->id,
+                                        'type' => StockMovementType::Out->value,
+                                        'grade' => $oldGrade,
+                                        'product_id' => $priorIn->product_id,
+                                        'warehouse_id' => $grn->warehouse_id,
+                                        'created_by' => $userId,
+                                        'quantity' => $netOld,
+                                        'cost_per_unit' => $batch->cost_per_kg,
+                                        'notes' => "Reclassified advance receipt {$grn->grn_number} to {$resolvedGrade}",
+                                    ]);
+                                }
+                                if ($newBatchTotal > 0.0001) {
+                                    StockMovement::query()->create([
+                                        'batch_id' => $batch->id,
+                                        'type' => StockMovementType::In->value,
+                                        'grade' => $resolvedGrade,
+                                        'product_id' => $productId,
+                                        'warehouse_id' => $grn->warehouse_id,
+                                        'created_by' => $userId,
+                                        'quantity' => $newBatchTotal,
+                                        'cost_per_unit' => $batch->cost_per_kg,
+                                        'notes' => "Advance receipt {$grn->grn_number} updated",
+                                    ]);
+                                }
+                            } elseif ($priorIn && abs($difference) > 0.0001) {
+                                StockMovement::query()->create([
+                                    'batch_id' => $batch->id,
+                                    'type' => $difference > 0 ? StockMovementType::In->value : StockMovementType::Out->value,
+                                    'grade' => $resolvedGrade,
+                                    'product_id' => $productId,
+                                    'warehouse_id' => $grn->warehouse_id,
+                                    'created_by' => $userId,
+                                    'quantity' => round(abs($difference), 3),
+                                    'cost_per_unit' => $batch->cost_per_kg,
+                                    'notes' => "Adjusted advance receipt {$grn->grn_number}",
+                                ]);
+                            }
                         }
                     }
 
@@ -851,10 +932,25 @@ class GoodsReceivedService
 
         $hasDispatches = StockMovement::query()
             ->whereIn('batch_id', $allBatchIds)
-            ->whereIn('type', [
-                StockMovementType::Out->value,
-                StockMovementType::Sale->value,
-            ])
+            ->where(function ($q): void {
+                $q->where('type', StockMovementType::Sale->value)
+                    ->orWhere(function ($outQ): void {
+                        $outQ->where('type', StockMovementType::Out->value)
+                            ->where(function ($refQ): void {
+                                $refQ->whereNotNull('shop_order_item_id')
+                                    ->orWhereNotNull('warehouse_sale_item_id')
+                                    ->orWhere(function ($notesQ): void {
+                                        $notesQ->whereNull('notes')
+                                            ->orWhere(function ($n): void {
+                                                $n->where('notes', 'not like', 'Partially segregated%')
+                                                    ->where('notes', 'not like', 'Regraded%')
+                                                    ->where('notes', 'not like', 'Reversed%')
+                                                    ->where('notes', 'not like', 'Cancelled advance receipt%');
+                                            });
+                                    });
+                            });
+                    });
+            })
             ->exists();
 
         if ($hasDispatches) {
@@ -867,7 +963,7 @@ class GoodsReceivedService
             $user = User::find($userId);
             $reversedDetails = [];
 
-            // Reverse linked stock batches (both parent and segregated child batches)
+            // Reverse linked stock batches (both parent and segregated child batches) via compensating movements
             foreach ($allBatches as $batch) {
                 $revKg = (float) $batch->total_kg;
                 $reversedDetails[] = [
@@ -876,7 +972,32 @@ class GoodsReceivedService
                     'reversed_total_kg' => $revKg,
                 ];
 
-                $batch->stockMovements()->delete();
+                $gradeBalances = StockMovement::query()
+                    ->where('batch_id', $batch->id)
+                    ->selectRaw(
+                        'grade, SUM(CASE WHEN type IN (?, ?) THEN quantity ELSE -quantity END) as net_qty',
+                        [StockMovementType::In->value, StockMovementType::SaleReversal->value]
+                    )
+                    ->groupBy('grade')
+                    ->get();
+
+                foreach ($gradeBalances as $gb) {
+                    $netQty = round((float) $gb->net_qty, 3);
+                    if ($netQty > 0.0001) {
+                        StockMovement::query()->create([
+                            'batch_id' => $batch->id,
+                            'product_id' => $batch->product_id,
+                            'warehouse_id' => $batch->warehouse_id,
+                            'created_by' => $userId,
+                            'grade' => $gb->grade instanceof ProductGrade ? $gb->grade->value : (string) $gb->grade,
+                            'type' => StockMovementType::Out->value,
+                            'quantity' => $netQty,
+                            'cost_per_unit' => (float) $batch->cost_per_kg,
+                            'notes' => "Cancelled advance receipt {$grn->grn_number}",
+                        ]);
+                    }
+                }
+
                 $batch->update([
                     'total_kg' => 0.0,
                     'status' => BatchStatus::Closed,

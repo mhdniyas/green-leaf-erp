@@ -363,32 +363,19 @@ class StockAdjustmentService
             $positiveTypes = [StockMovementType::In->value, StockMovementType::SaleReversal->value];
             $negativeTypes = [StockMovementType::Out->value, StockMovementType::Wastage->value, StockMovementType::Sale->value, StockMovementType::Adjustment->value];
             $lots = StockMovement::query()->where('product_id', $productId)
-                ->where(function ($query): void {
-                    $query->where('grade', '!=', ProductGrade::Unsorted->value)
-                        ->orWhereDoesntHave('batch', fn ($batchQuery) => $batchQuery->where('status', BatchStatus::Pending->value));
-                })
+                ->whereDoesntHave('batch', fn ($batchQuery) => $batchQuery->where('status', BatchStatus::Pending->value))
                 ->whereDoesntHave('batch', fn ($batchQuery) => $batchQuery->where('warehouse_receive_pending', true))
                 ->selectRaw('batch_id, warehouse_id, grade, MAX(cost_per_unit) as cost_per_unit, SUM(CASE WHEN type IN (?, ?) THEN quantity WHEN type IN (?, ?, ?, ?) THEN -quantity ELSE 0 END) as available_quantity', [...$positiveTypes, ...$negativeTypes])
                 ->groupBy('batch_id', 'warehouse_id', 'grade')->havingRaw('available_quantity > 0.0001')->lockForUpdate()->get();
             $pending = StockBatch::query()->where('product_id', $productId)->where('status', BatchStatus::Pending->value)->where('warehouse_receive_pending', false)->lockForUpdate()->get();
-            $batchIds = $pending->pluck('id');
-            $wastageByBatch = WastageEntry::query()->whereIn('batch_id', $batchIds)->selectRaw('batch_id, SUM(quantity) as quantity')->groupBy('batch_id')->pluck('quantity', 'batch_id');
-            $writeOffByBatch = StockMovement::query()->whereIn('batch_id', $batchIds)->whereIn('type', [
-                StockMovementType::Out->value,
-                StockMovementType::Sale->value,
-                StockMovementType::Wastage->value,
-                StockMovementType::Adjustment->value,
-            ])->selectRaw('batch_id, SUM(quantity) as quantity')->groupBy('batch_id')->pluck('quantity', 'batch_id');
-
             foreach ($pending as $batch) {
-                $wasted = (float) ($wastageByBatch[$batch->id] ?? 0.0);
-                $writtenOff = (float) ($writeOffByBatch[$batch->id] ?? 0.0);
-                $available = max(0.0, (float) $batch->total_kg - $wasted - $writtenOff);
+                $available = $this->ledger->batchLedgerAvailableQty($batch);
+                $batchGrade = ProductGrade::tryResolve($batch->purchase_grade) ?? ProductGrade::Unsorted;
                 if ($available > 0.0001) {
                     $lots->push((object) [
                         'batch_id' => $batch->id,
                         'warehouse_id' => $batch->warehouse_id,
-                        'grade' => ProductGrade::Unsorted->value,
+                        'grade' => $batchGrade->value,
                         'cost_per_unit' => $batch->cost_per_kg,
                         'available_quantity' => $available,
                     ]);
@@ -397,7 +384,7 @@ class StockAdjustmentService
                         'product_id' => $productId,
                         'batch_id' => $batch->id,
                         'recorded_by' => $userId,
-                        'grade' => ProductGrade::Unsorted->value,
+                        'grade' => $batchGrade->value,
                         'quantity' => $available,
                         'cost_per_kg' => (float) $batch->cost_per_kg,
                         'reason' => WastageReason::Unsold->value,

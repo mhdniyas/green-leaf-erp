@@ -255,7 +255,7 @@ class StockController extends Controller
 
         $cachedBaseStock = $this->readCache->remember(
             scopes: ['inventory_stock'],
-            dataset: 'stock_by_product_grade_v1',
+            dataset: 'stock_by_product_grade_v3',
             ttlSeconds: 180,
             callback: fn (): array => $this->stockMovements
                 ->currentStockByProductAndGrade($date, $selectedWarehouseId)

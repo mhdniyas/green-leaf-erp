@@ -24,6 +24,7 @@ use App\Notifications\LateRequisitionSubmittedNotification;
 use App\Notifications\PurchaseOrderCreatedNotification;
 use App\Notifications\PurchasingOrderRevisionRequestedNotification;
 use App\Notifications\PurchasingOrderSubmittedNotification;
+use App\Services\Inventory\StockAllocationHistory;
 use App\Services\Inventory\StockLedgerService;
 use App\Services\Pricing\PriceBoardService;
 use App\Services\Purchasing\PurchaserBusinessDayService;
@@ -167,10 +168,12 @@ class RequisitionController extends Controller
                 }
 
                 if ($autoApproveOrder) {
+                    app(StockAllocationHistory::class)->baselineOrder($shopOrder);
                     $shopOrder->items()->update([
                         'approved_qty' => DB::raw('requested_qty'),
                         'notes' => PurchaserBusinessDayService::AUTO_APPROVE_MANAGER_NOTE,
                     ]);
+                    app(StockAllocationHistory::class)->recordOrder($shopOrder);
 
                     $this->syncPurchaseOrdersForDate($businessDate);
                 }
@@ -354,17 +357,21 @@ class RequisitionController extends Controller
         ]);
 
         if ($autoApproveOrder) {
+            app(StockAllocationHistory::class)->baselineOrder($order);
             $order->items()->update([
                 'approved_qty' => DB::raw('requested_qty'),
                 'notes' => PurchaserBusinessDayService::AUTO_APPROVE_MANAGER_NOTE,
             ]);
+            app(StockAllocationHistory::class)->recordOrder($order);
 
             $this->syncPurchaseOrdersForDate($order->business_date);
         } else {
+            app(StockAllocationHistory::class)->baselineOrder($order);
             $order->items()->update([
                 'approved_qty' => null,
                 'notes' => null,
             ]);
+            app(StockAllocationHistory::class)->recordOrder($order);
         }
 
         return [
@@ -504,10 +511,12 @@ class RequisitionController extends Controller
 
             $this->syncShopOrderItems($shopOrder, $items);
 
+            app(StockAllocationHistory::class)->baselineOrder($shopOrder);
             $shopOrder->items()->update([
                 'approved_qty' => DB::raw('requested_qty'),
                 'notes' => $managerNote,
             ]);
+            app(StockAllocationHistory::class)->recordOrder($shopOrder);
 
             return $shopOrder->fresh(['items.product']);
         });

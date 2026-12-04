@@ -41,6 +41,7 @@ class EmptyInventoryTest extends TestCase
         $admin = User::factory()->create();
         $admin->assignRole('admin');
         $pendingBatch = StockBatch::factory()->pending()->create([
+            'purchase_grade' => ProductGrade::Unsorted->value,
             'warehouse_id' => Warehouse::factory(),
             'warehouse_receive_pending' => $receiptPending,
             'total_kg' => 50,

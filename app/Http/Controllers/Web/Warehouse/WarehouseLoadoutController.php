@@ -247,9 +247,11 @@ class WarehouseLoadoutController extends Controller
             DB::transaction(function () use ($shopOrder, $unpricedNames): void {
                 ShopOrder::lockForUpdate()->find($shopOrder->id);
 
-                $removedCount = $shopOrder->items()
+                $removedItems = $shopOrder->items()
                     ->whereHas('product', fn ($q) => $q->whereIn('name', $unpricedNames))
-                    ->delete();
+                    ->get();
+                $removedCount = $removedItems->count();
+                $removedItems->each->delete();
 
                 $shopOrder->update([
                     'delivery_notes' => trim(

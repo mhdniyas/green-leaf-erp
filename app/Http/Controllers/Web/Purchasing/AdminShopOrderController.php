@@ -10,6 +10,7 @@ use App\Models\Category;
 use App\Models\Shop;
 use App\Models\ShopOrder;
 use App\Models\ShopPreset;
+use App\Services\Inventory\StockAllocationHistory;
 use App\Services\Pricing\PriceBoardService;
 use App\Services\Purchasing\PurchaserBusinessDayService;
 use App\Services\Requisition\MultiGradeOrderGate;
@@ -212,10 +213,12 @@ class AdminShopOrderController extends Controller
             $this->shopOrderItemSyncService->syncShopOrderItems($order, $items);
 
             if ($order->state === 'approved') {
+                app(StockAllocationHistory::class)->baselineOrder($order);
                 $order->items()->update([
                     'approved_qty' => DB::raw('requested_qty'),
                     'notes' => self::MANAGER_NOTE,
                 ]);
+                app(StockAllocationHistory::class)->recordOrder($order);
             }
 
             return $order->fresh(['items.product', 'shop']);

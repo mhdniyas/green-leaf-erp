@@ -413,7 +413,7 @@ class WarehouseReceiverController extends Controller
                     continue;
                 }
 
-                StockBatch::query()->create([
+                $directBatch = StockBatch::query()->create([
                     'product_id' => $item->product_id,
                     'warehouse_id' => (int) $itemData['warehouse_id'],
                     'created_by' => $userId,
@@ -429,6 +429,13 @@ class WarehouseReceiverController extends Controller
                     'warehouse_confirmed_by' => $userId,
                     'notes' => "Direct purchase received from admin order: {$order->order_number}",
                 ]);
+
+                app(StockLedgerService::class)->recordBatchReceiptIfMissing(
+                    $directBatch,
+                    $userId,
+                    now(),
+                    "Direct purchase received from admin order: {$order->order_number}",
+                );
             }
 
             $order->update([
@@ -673,6 +680,13 @@ class WarehouseReceiverController extends Controller
                 'status' => BatchStatus::Sorted,
                 'sorted_at' => now(),
             ]);
+        } elseif ((float) $batch->total_kg > 0) {
+            app(StockLedgerService::class)->recordBatchReceiptIfMissing(
+                $batch->fresh(),
+                (int) $request->user()->id,
+                now(),
+                'Warehouse receipt confirmed',
+            );
         }
 
         activity()
@@ -747,6 +761,13 @@ class WarehouseReceiverController extends Controller
                     'status' => BatchStatus::Sorted,
                     'sorted_at' => now(),
                 ]);
+            } elseif ((float) $batch->total_kg > 0) {
+                app(StockLedgerService::class)->recordBatchReceiptIfMissing(
+                    $batch->fresh(),
+                    $userId,
+                    now(),
+                    'Warehouse receipt confirmed',
+                );
             }
         }
 
@@ -1216,6 +1237,13 @@ class WarehouseReceiverController extends Controller
                             'status' => BatchStatus::Sorted,
                             'sorted_at' => now(),
                         ]);
+                    } elseif ($newTotalKg > 0) {
+                        app(StockLedgerService::class)->recordBatchReceiptIfMissing(
+                            $batch->fresh(),
+                            $userId,
+                            now(),
+                            "Warehouse receipt confirmed from {$approvedGrn->grn_number}",
+                        );
                     }
 
                     activity()

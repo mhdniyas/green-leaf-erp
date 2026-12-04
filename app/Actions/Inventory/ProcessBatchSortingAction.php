@@ -15,6 +15,7 @@ use App\Models\StockBatch;
 use App\Models\StockMovement;
 use App\Models\User;
 use App\Models\WastageEntry;
+use App\Services\Inventory\StockLedgerService;
 use App\Services\Pricing\PriceBoardService;
 use Illuminate\Support\Facades\DB;
 
@@ -48,17 +49,7 @@ class ProcessBatchSortingAction
         $totalSorted = $data->totalSortedKg();
         $tolerance = 0.01;
 
-        $writeOffQuantity = (float) StockMovement::query()
-            ->where('batch_id', $batch->id)
-            ->whereIn('type', [
-                StockMovementType::Out->value,
-                StockMovementType::Sale->value,
-                StockMovementType::Wastage->value,
-                StockMovementType::Adjustment->value,
-            ])
-            ->sum('quantity');
-
-        $expectedTotal = round(max(0.0, (float) $batch->total_kg - $writeOffQuantity), 3);
+        $expectedTotal = app(StockLedgerService::class)->batchLedgerAvailableQty($batch);
 
         if (abs($totalSorted - $expectedTotal) > $tolerance) {
             throw new SortingQuantityMismatchException(
@@ -67,6 +58,26 @@ class ProcessBatchSortingAction
         }
 
         return DB::transaction(function () use ($batch, $data, $userId, $expectedTotal): StockBatch {
+            app(StockLedgerService::class)->recordBatchReceiptIfMissing(
+                $batch,
+                $userId,
+                $batch->created_at,
+            );
+
+            $sourceGrade = ProductGrade::tryResolve($batch->purchase_grade)?->value ?? ProductGrade::Unsorted->value;
+            if ($expectedTotal > 0.0001) {
+                StockMovement::create([
+                    'batch_id' => $batch->id,
+                    'product_id' => $batch->product_id,
+                    'created_by' => $userId,
+                    'grade' => $sourceGrade,
+                    'type' => StockMovementType::Out->value,
+                    'quantity' => $expectedTotal,
+                    'cost_per_unit' => $batch->cost_per_kg,
+                    'warehouse_id' => $batch->warehouse_id,
+                    'notes' => "Sorted batch {$batch->reference} from {$sourceGrade}",
+                ]);
+            }
 
             foreach ($data->grades as $gradeEntry) {
                 /** @var ProductGrade $grade */

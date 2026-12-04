@@ -221,7 +221,7 @@ class ShopOrderItemSyncService
             ->all();
 
         if ($itemsToDelete !== []) {
-            $order->items()->whereIn('id', $itemsToDelete)->delete();
+            $order->items()->whereIn('id', $itemsToDelete)->get()->each->delete();
         }
     }
 

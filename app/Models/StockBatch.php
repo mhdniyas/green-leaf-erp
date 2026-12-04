@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Models;
 
 use App\Enums\Inventory\BatchStatus;
+use App\Enums\Inventory\ProductGrade;
 use App\Enums\Inventory\StockMovementType;
 use Database\Factories\StockBatchFactory;
 use Illuminate\Database\Eloquent\Builder;
@@ -68,6 +69,41 @@ class StockBatch extends Model
         'updated_at' => 'datetime',
         'deleted_at' => 'datetime',
     ];
+
+    protected static function booted(): void
+    {
+        static::deleted(function (StockBatch $batch): void {
+            if ($batch->isForceDeleting()) {
+                return;
+            }
+
+            $gradeBalances = StockMovement::query()
+                ->where('batch_id', $batch->id)
+                ->selectRaw(
+                    'grade, SUM(CASE WHEN type IN (?, ?) THEN quantity ELSE -quantity END) as net_qty',
+                    [StockMovementType::In->value, StockMovementType::SaleReversal->value]
+                )
+                ->groupBy('grade')
+                ->get();
+
+            foreach ($gradeBalances as $gb) {
+                $netQty = round((float) $gb->net_qty, 3);
+                if ($netQty > 0.0001) {
+                    StockMovement::query()->create([
+                        'batch_id' => $batch->id,
+                        'product_id' => $batch->product_id,
+                        'warehouse_id' => $batch->warehouse_id,
+                        'created_by' => $batch->updated_by ?? $batch->created_by,
+                        'grade' => $gb->grade instanceof ProductGrade ? $gb->grade->value : (string) $gb->grade,
+                        'type' => StockMovementType::Out->value,
+                        'quantity' => $netQty,
+                        'cost_per_unit' => (float) $batch->cost_per_kg,
+                        'notes' => "Batch {$batch->reference} deleted/reversed",
+                    ]);
+                }
+            }
+        });
+    }
 
     public function getActivitylogOptions(): LogOptions
     {
@@ -278,10 +314,15 @@ class StockBatch extends Model
             return 0.0;
         }
 
+        $inQuantity = (float) $this->stockMovements()
+            ->where('type', StockMovementType::In->value)
+            ->sum('quantity');
+
         $writeOffQuantity = (float) $this->stockMovements()
             ->whereIn('type', [
                 StockMovementType::Out->value,
                 StockMovementType::Sale->value,
+                StockMovementType::Wastage->value,
                 StockMovementType::Adjustment->value,
             ])
             ->sum('quantity');
@@ -289,6 +330,12 @@ class StockBatch extends Model
         $reversalQuantity = (float) $this->stockMovements()
             ->where('type', StockMovementType::SaleReversal->value)
             ->sum('quantity');
+
+        if ($inQuantity > 0.0001) {
+            $ledgerAvailable = max(0.0, $inQuantity + $reversalQuantity - $writeOffQuantity - $this->allocated_qty);
+
+            return round($ledgerAvailable, 3);
+        }
 
         $netWriteOff = max(0.0, $writeOffQuantity - $reversalQuantity);
 

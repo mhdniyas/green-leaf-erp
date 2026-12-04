@@ -210,7 +210,7 @@ class ShopOrderRevisionService
                     // Remove genuine duplicate rows for the same product and grade (not the baseline).
                     $extraItemIds = $existingProductItems->skip(1)->pluck('id')->all();
                     if ($extraItemIds !== []) {
-                        $order->items()->whereIn('id', $extraItemIds)->delete();
+                        $order->items()->whereIn('id', $extraItemIds)->get()->each->delete();
                     }
                 } else {
                     // New product-grade added via late revision — create the item.
@@ -236,7 +236,7 @@ class ShopOrderRevisionService
                 // Remove genuine duplicate rows for this product and grade only.
                 $extraItemIds = $existingProductItems->skip(1)->pluck('id')->all();
                 if ($extraItemIds !== []) {
-                    $order->items()->whereIn('id', $extraItemIds)->delete();
+                    $order->items()->whereIn('id', $extraItemIds)->get()->each->delete();
                 }
             }
 

@@ -18,6 +18,7 @@ use App\Models\User;
 use App\Models\Warehouse;
 use App\Repositories\Inventory\StockBatchRepository;
 use App\Services\Finance\JournalService;
+use App\Services\Inventory\StockLedgerService;
 use App\Services\Pricing\PriceBoardService;
 use App\Services\Purchasing\DailyInventoryComparisonService;
 use App\Services\Purchasing\VendorPriceService;
@@ -108,6 +109,13 @@ class ApproveGoodsReceiptAction
                             'status' => BatchStatus::Sorted,
                             'sorted_at' => now(),
                         ]);
+                    } elseif ($newTotalKg > 0) {
+                        app(StockLedgerService::class)->recordBatchReceiptIfMissing(
+                            $batch->fresh(),
+                            $userId,
+                            now(),
+                            "Warehouse receipt confirmed from {$approvedGrn->grn_number}",
+                        );
                     }
 
                     activity()
@@ -221,6 +229,13 @@ class ApproveGoodsReceiptAction
                         'status' => BatchStatus::Sorted,
                         'sorted_at' => now(),
                     ]);
+                } elseif ($isWarehouseAdvance && $receivedQty > 0) {
+                    app(StockLedgerService::class)->recordBatchReceiptIfMissing(
+                        $batch,
+                        $userId,
+                        now(),
+                        "Advance receipt from {$grn->grn_number}",
+                    );
                 }
             }
 

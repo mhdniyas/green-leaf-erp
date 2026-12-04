@@ -11,8 +11,11 @@ use App\Models\Product;
 use App\Models\ShopOrderItem;
 use App\Models\StockAdjustment;
 use App\Models\StockMovement;
+use App\Models\WarehouseCreditNoteItem;
+use App\Models\WarehouseCreditNoteItemMovement;
 use App\Models\WastageEntry;
 use App\Repositories\BaseRepository;
+use App\Services\Inventory\StockAllocationHistory;
 use App\Services\Purchasing\PurchaserReadCacheService;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Carbon;
@@ -97,7 +100,7 @@ class StockMovementRepository extends BaseRepository
         $adjustments = StockAdjustment::query()
             ->when($scopedProductIds !== null, fn ($q) => $q->whereIn('product_id', $scopedProductIds))
             ->when($warehouseId !== null, fn ($q) => $q->where(fn ($sub) => $sub->where('warehouse_id', $warehouseId)->orWhereNull('warehouse_id')))
-            ->when($targetDate, fn ($q) => $q->where('business_date', '<=', $targetDate))
+            ->when($targetDate, fn ($q) => $q->where('business_date', '<', Carbon::parse($targetDate)->addDay()->toDateString()))
             ->when($targetEndOfDay, fn ($q) => $q->where('created_at', '<=', $targetEndOfDay))
             ->orderByDesc('business_date')
             ->orderByDesc('id')
@@ -139,53 +142,8 @@ class StockMovementRepository extends BaseRepository
             ];
         }
 
-        // 1. Fetch pending batches (confirmed, not yet sorted) and filter superseded adjustments in PHP
-        $pendingBatches = DB::table('stock_batches')
-            ->where('status', BatchStatus::Pending->value)
-            ->where('warehouse_receive_pending', false)
-            ->whereNull('deleted_at')
-            ->when($scopedProductIds !== null, fn ($q) => $q->whereIn('product_id', $scopedProductIds))
-            ->when($targetEndOfDay, fn ($q) => $q->where('received_at', '<=', $targetEndOfDay))
-            ->when($warehouseId, fn ($q) => $q->where('warehouse_id', $warehouseId))
-            ->get(['id', 'product_id', 'total_kg', 'received_at', 'warehouse_id', 'purchase_grade', 'created_at']);
-
-        if ($adjustmentsByProduct !== []) {
-            $pendingBatches = $pendingBatches->filter(function (object $batch) use ($adjustmentsByProduct): bool {
-                $pAdjs = $adjustmentsByProduct[(int) $batch->product_id] ?? null;
-                if ($pAdjs === null) {
-                    return true;
-                }
-
-                $batchPurchaseGrade = $batch->purchase_grade;
-                $isUnsortedBatch = $batchPurchaseGrade === null
-                    || $batchPurchaseGrade === ''
-                    || in_array($batchPurchaseGrade, ['U', 'MIXED', 'Unsorted', 'UNSORTED'], true);
-
-                foreach ($pAdjs as $adj) {
-                    if ($adj->warehouse_id !== null && (int) $batch->warehouse_id !== $adj->warehouse_id) {
-                        continue;
-                    }
-                    if ($adj->grade === ProductGrade::Unsorted->value) {
-                        if (! $isUnsortedBatch) {
-                            continue;
-                        }
-                    } elseif ($adj->grade !== null) {
-                        if ($batchPurchaseGrade !== $adj->grade) {
-                            continue;
-                        }
-                    }
-                    if ((string) $batch->created_at <= $adj->created_at) {
-                        return false;
-                    }
-                }
-
-                return true;
-            })->values();
-        }
-
-        $pendingBatchIds = $pendingBatches->pluck('id')->map(fn ($id): int => (int) $id)->values()->all();
-
-        // 2. Aggregate post-adjustment stock_movements using (product_id, created_at) index
+        // 1. Aggregate post-adjustment stock_movements using (product_id, created_at) index
+        // Pure dated ledger: no dependence on live stock_batches.status, total_kg, warehouse_receive_pending, or deleted_at.
         $cutoffProducts = [];
         $uncoveredProductIds = [];
         $allTargetProductIds = $scopedProductIds ?? array_keys($productMap);
@@ -225,38 +183,21 @@ class StockMovementRepository extends BaseRepository
             $positiveMovementTypes,
             $negativeMovementTypes,
             $targetEndOfDay,
-            $warehouseId,
-            $pendingBatchIds
+            $warehouseId
         ): Collection {
             return $baseQuery
                 ->leftJoin('stock_batches', 'stock_movements.batch_id', '=', 'stock_batches.id')
-                ->where(function ($q): void {
+                ->where(function ($q) use ($targetEndOfDay): void {
                     $q->whereNull('stock_batches.id')
-                        ->orWhereNotNull('stock_batches.deleted_at')
-                        ->orWhere('stock_batches.warehouse_receive_pending', 0);
-                })
-                ->when(! empty($pendingBatchIds), function ($q) use ($pendingBatchIds): void {
-                    $q->where(function ($sub) use ($pendingBatchIds): void {
-                        $sub->whereNull('stock_movements.batch_id')
-                            ->orWhereNotIn('stock_movements.batch_id', $pendingBatchIds);
-                    });
-                })
-                ->where(function ($q): void {
-                    $q->whereIn('stock_movements.type', [
-                        StockMovementType::Out->value,
-                        StockMovementType::Sale->value,
-                        StockMovementType::Adjustment->value,
-                        StockMovementType::SaleReversal->value,
-                    ])->orWhere(function ($sub): void {
-                        $sub->whereIn('stock_movements.type', [
-                            StockMovementType::In->value,
-                            StockMovementType::Wastage->value,
-                        ])->where(function ($b): void {
-                            $b->whereNull('stock_batches.id')
-                                ->orWhereNotNull('stock_batches.deleted_at')
-                                ->orWhere('stock_batches.status', '!=', BatchStatus::Pending->value);
+                        ->orWhere(function ($confirmed) use ($targetEndOfDay): void {
+                            $confirmed->where('stock_batches.warehouse_receive_pending', 0)
+                                ->when($targetEndOfDay, function ($dt) use ($targetEndOfDay): void {
+                                    $dt->where(function ($inner) use ($targetEndOfDay): void {
+                                        $inner->whereNull('stock_batches.warehouse_confirmed_at')
+                                            ->orWhere('stock_batches.warehouse_confirmed_at', '<=', $targetEndOfDay);
+                                    });
+                                });
                         });
-                    });
                 })
                 ->when($targetEndOfDay, fn ($q) => $q->where('stock_movements.created_at', '<=', $targetEndOfDay))
                 ->when($warehouseId, fn ($q) => $q->where('stock_movements.warehouse_id', $warehouseId))
@@ -353,33 +294,17 @@ class StockMovementRepository extends BaseRepository
                 ->when($scopedProductIds !== null, fn ($q) => $q->whereIn('stock_movements.product_id', $scopedProductIds))
                 ->when($targetEndOfDay, fn ($q) => $q->where('stock_movements.created_at', '<=', $targetEndOfDay))
                 ->when($warehouseId, fn ($q) => $q->where('stock_movements.warehouse_id', $warehouseId))
-                ->where(function ($q): void {
+                ->where(function ($q) use ($targetEndOfDay): void {
                     $q->whereNull('stock_batches.id')
-                        ->orWhereNotNull('stock_batches.deleted_at')
-                        ->orWhere('stock_batches.warehouse_receive_pending', 0);
-                })
-                ->when(! empty($pendingBatchIds), function ($q) use ($pendingBatchIds): void {
-                    $q->where(function ($sub) use ($pendingBatchIds): void {
-                        $sub->whereNull('stock_movements.batch_id')
-                            ->orWhereNotIn('stock_movements.batch_id', $pendingBatchIds);
-                    });
-                })
-                ->where(function ($q): void {
-                    $q->whereIn('stock_movements.type', [
-                        StockMovementType::Out->value,
-                        StockMovementType::Sale->value,
-                        StockMovementType::Adjustment->value,
-                        StockMovementType::SaleReversal->value,
-                    ])->orWhere(function ($sub): void {
-                        $sub->whereIn('stock_movements.type', [
-                            StockMovementType::In->value,
-                            StockMovementType::Wastage->value,
-                        ])->where(function ($b): void {
-                            $b->whereNull('stock_batches.id')
-                                ->orWhereNotNull('stock_batches.deleted_at')
-                                ->orWhere('stock_batches.status', '!=', BatchStatus::Pending->value);
+                        ->orWhere(function ($confirmed) use ($targetEndOfDay): void {
+                            $confirmed->where('stock_batches.warehouse_receive_pending', 0)
+                                ->when($targetEndOfDay, function ($dt) use ($targetEndOfDay): void {
+                                    $dt->where(function ($inner) use ($targetEndOfDay): void {
+                                        $inner->whereNull('stock_batches.warehouse_confirmed_at')
+                                            ->orWhere('stock_batches.warehouse_confirmed_at', '<=', $targetEndOfDay);
+                                    });
+                                });
                         });
-                    });
                 })
                 ->get([
                     'stock_movements.product_id',
@@ -454,110 +379,6 @@ class StockMovementRepository extends BaseRepository
             })
             ->values();
 
-        $pendingProductDateKeys = $pendingBatches
-            ->map(fn ($batch): string => $batch->product_id.'|'.substr((string) $batch->received_at, 0, 10))
-            ->unique()
-            ->values();
-        $pendingProductIds = $pendingBatches->pluck('product_id')->unique()->values();
-        $pendingDates = $pendingBatches->map(fn ($batch): string => substr((string) $batch->received_at, 0, 10))->unique()->values();
-
-        $allocatedByProductDate = collect();
-        if ($pendingProductIds->isNotEmpty() && $pendingDates->isNotEmpty()) {
-            $allocatedByProductDate = ShopOrderItem::query()
-                ->join('shop_orders', 'shop_orders.id', '=', 'shop_order_items.shop_order_id')
-                ->whereIn('shop_order_items.product_id', $pendingProductIds)
-                ->whereIn('shop_orders.business_date', $pendingDates)
-                ->where('shop_orders.state', 'approved')
-                ->where('shop_order_items.sorting_status', 'allocated')
-                ->selectRaw('shop_order_items.product_id, DATE(shop_orders.business_date) as business_date, SUM(shop_order_items.approved_qty) as approved_qty')
-                ->groupBy('shop_order_items.product_id', DB::raw('DATE(shop_orders.business_date)'))
-                ->get()
-                ->mapWithKeys(fn ($row): array => [$row->product_id.'|'.$row->business_date => (float) $row->approved_qty]);
-        }
-
-        $wastageByBatch = collect();
-        $movementNetByBatch = collect();
-        if (! empty($pendingBatchIds)) {
-            $wastageByBatch = WastageEntry::query()
-                ->when($targetDate, fn ($q) => $q->where('wastage_date', '<=', $targetDate))
-                ->whereIn('batch_id', $pendingBatchIds)
-                ->selectRaw('batch_id, SUM(quantity) as quantity')
-                ->groupBy('batch_id')
-                ->pluck('quantity', 'batch_id');
-
-            $movementNetByBatch = StockMovement::query()
-                ->when($targetEndOfDay, fn ($q) => $q->where('created_at', '<=', $targetEndOfDay))
-                ->whereIn('batch_id', $pendingBatchIds)
-                ->selectRaw(
-                    'batch_id, '.
-                    'SUM(CASE WHEN type IN (?, ?, ?) THEN quantity ELSE 0 END) as write_off_qty, '.
-                    'SUM(CASE WHEN type = ? THEN quantity ELSE 0 END) as wastage_mv_qty, '.
-                    'SUM(CASE WHEN type = ? THEN quantity ELSE 0 END) as reversal_qty',
-                    [
-                        StockMovementType::Out->value,
-                        StockMovementType::Sale->value,
-                        StockMovementType::Adjustment->value,
-                        StockMovementType::Wastage->value,
-                        StockMovementType::SaleReversal->value,
-                    ]
-                )
-                ->groupBy('batch_id')
-                ->get()
-                ->keyBy('batch_id');
-        }
-
-        $pendingStock = [];
-        $allocatedConsumedByProductDate = $pendingProductDateKeys->mapWithKeys(fn (string $key): array => [$key => 0.0]);
-        foreach ($pendingBatches as $batch) {
-            $productIdKey = (int) $batch->product_id;
-            $meta = $productMap[$productIdKey] ?? null;
-            if ($meta === null) {
-                continue;
-            }
-
-            $mvAgg = $movementNetByBatch->get($batch->id);
-            $wastedQty = max((float) ($wastageByBatch[$batch->id] ?? 0), (float) ($mvAgg?->wastage_mv_qty ?? 0.0));
-            $netWriteOff = max(0.0, (float) ($mvAgg?->write_off_qty ?? 0.0) - (float) ($mvAgg?->reversal_qty ?? 0.0));
-            $rDate = substr((string) $batch->received_at, 0, 10);
-            $productDateKey = $batch->product_id.'|'.$rDate;
-            $remainingAllocated = max(
-                0.0,
-                (float) ($allocatedByProductDate[$productDateKey] ?? 0.0) - (float) ($allocatedConsumedByProductDate[$productDateKey] ?? 0.0)
-            );
-            $maxAllocatable = max(0.0, (float) $batch->total_kg - $wastedQty - $netWriteOff);
-            $allocatedQty = min($maxAllocatable, $remainingAllocated);
-            $allocatedConsumedByProductDate[$productDateKey] = (float) ($allocatedConsumedByProductDate[$productDateKey] ?? 0.0) + $allocatedQty;
-            $qty = max(0.0, (float) $batch->total_kg - $wastedQty - $allocatedQty - $netWriteOff);
-            if ($qty <= 0.0001) {
-                continue;
-            }
-
-            $batchGrade = ($batch->purchase_grade === null || trim((string) $batch->purchase_grade) === '')
-                ? ProductGrade::Unsorted->value
-                : (ProductGrade::tryResolve((string) $batch->purchase_grade)?->value ?? trim((string) $batch->purchase_grade));
-            $stockKey = $productIdKey.'|'.$batchGrade;
-
-            if (! isset($pendingStock[$stockKey])) {
-                $pendingStock[$stockKey] = [
-                    'product_id' => $productIdKey,
-                    'product_route_key' => $meta['product_route_key'],
-                    'product_name' => $meta['product_name'],
-                    'product_sku' => $meta['product_sku'],
-                    'product_unit' => $meta['product_unit'],
-                    'product_image' => $meta['product_image'],
-                    'category_name' => $meta['category_name'] ?? 'Other',
-                    'buffer_qty' => $meta['buffer_qty'],
-                    'carryover_enabled' => $meta['carryover_enabled'],
-                    'grade' => $batchGrade,
-                    'current_stock' => 0.0,
-                ];
-            }
-
-            $pendingStock[$stockKey]['current_stock'] += $qty;
-        }
-
-        $unsortedCollection = collect(array_values($pendingStock))->map(static fn (array $item): object => (object) $item);
-
         // 3. Build baseline rows from authoritative adjustments
         $baselineRows = [];
         foreach ($latestAdjustments as $adj) {
@@ -582,8 +403,82 @@ class StockMovementRepository extends BaseRepository
         }
         $baselineCollection = collect($baselineRows);
 
-        // 4. Merge all collections and group by product_id and grade
-        $merged = $movementsStock->concat($unsortedCollection)->concat($baselineCollection);
+        // 4. Fallback for un-backfilled / factory-created Pending batches that have no IN movement yet
+        $legacyPendingRows = DB::table('stock_batches')
+            ->where('status', BatchStatus::Pending->value)
+            ->where('warehouse_receive_pending', false)
+            ->whereNull('deleted_at')
+            ->when($scopedProductIds !== null, fn ($q) => $q->whereIn('product_id', $scopedProductIds))
+            ->when($targetEndOfDay, fn ($q) => $q->where('received_at', '<=', $targetEndOfDay))
+            ->when($warehouseId, fn ($q) => $q->where('warehouse_id', $warehouseId))
+            ->whereNotExists(function ($sub): void {
+                $sub->select(DB::raw(1))
+                    ->from('stock_movements')
+                    ->whereColumn('stock_movements.batch_id', 'stock_batches.id')
+                    ->where('stock_movements.type', StockMovementType::In->value);
+            })
+            ->get(['id', 'product_id', 'total_kg', 'warehouse_id', 'purchase_grade', 'created_at']);
+
+        $legacyPendingCollection = collect();
+        if ($legacyPendingRows->isNotEmpty()) {
+            $legacyBatchIds = $legacyPendingRows->pluck('id');
+            $wastageEntries = WastageEntry::query()
+                ->whereIn('batch_id', $legacyBatchIds)
+                ->when($targetEndOfDay, fn ($q) => $q->where('created_at', '<=', $targetEndOfDay))
+                ->when($targetDate, fn ($q) => $q->whereDate('wastage_date', '<=', $targetDate))
+                ->whereNotIn('id', WarehouseCreditNoteItem::query()->whereNotNull('wastage_entry_id')->select('wastage_entry_id'))
+                ->selectRaw('batch_id, SUM(quantity) as quantity')
+                ->groupBy('batch_id')->pluck('quantity', 'batch_id');
+            $postedWastage = StockMovement::query()
+                ->whereIn('batch_id', $legacyBatchIds)
+                ->where('type', StockMovementType::Wastage->value)
+                ->when($targetEndOfDay, fn ($q) => $q->where('created_at', '<=', $targetEndOfDay))
+                ->whereNotIn('id', WarehouseCreditNoteItemMovement::query()->whereNotNull('stock_movement_id')->select('stock_movement_id'))
+                ->selectRaw('batch_id, SUM(quantity) as quantity')
+                ->groupBy('batch_id')->pluck('quantity', 'batch_id');
+
+            $legacyItems = [];
+            foreach ($legacyPendingRows as $batch) {
+                $meta = $productMap[(int) $batch->product_id] ?? null;
+                if ($meta === null || (float) $batch->total_kg <= 0.0001) {
+                    continue;
+                }
+                $superseded = false;
+                foreach ($adjustmentsByProduct[(int) $batch->product_id] ?? [] as $adj) {
+                    if ($adj->warehouse_id !== null && (int) $batch->warehouse_id !== $adj->warehouse_id) {
+                        continue;
+                    }
+                    if ((string) $batch->created_at <= $adj->created_at) {
+                        $superseded = true;
+                        break;
+                    }
+                }
+                if ($superseded) {
+                    continue;
+                }
+                $batchGrade = ($batch->purchase_grade === null || trim((string) $batch->purchase_grade) === '')
+                    ? ProductGrade::Unsorted->value
+                    : (ProductGrade::tryResolve((string) $batch->purchase_grade)?->value ?? trim((string) $batch->purchase_grade));
+                $legacyItems[] = (object) [
+                    'product_id' => (int) $batch->product_id,
+                    'product_route_key' => $meta['product_route_key'],
+                    'product_name' => $meta['product_name'],
+                    'product_sku' => $meta['product_sku'],
+                    'product_unit' => $meta['product_unit'],
+                    'product_image' => $meta['product_image'],
+                    'category_name' => $meta['category_name'] ?? 'Other',
+                    'buffer_qty' => $meta['buffer_qty'],
+                    'carryover_enabled' => $meta['carryover_enabled'],
+                    'grade' => $batchGrade,
+                    'current_stock' => (float) $batch->total_kg - max(0.0,
+                        (float) ($wastageEntries[$batch->id] ?? 0) - (float) ($postedWastage[$batch->id] ?? 0)),
+                ];
+            }
+            $legacyPendingCollection = collect($legacyItems);
+        }
+
+        // 5. Merge movements, legacy pending fallback, and baseline rows, grouped by product_id and grade
+        $merged = $movementsStock->concat($legacyPendingCollection)->concat($baselineCollection);
 
         $grouped = $merged->groupBy(fn ($item) => $item->product_id.'|'.(ProductGrade::tryResolve($item->grade)?->value ?? $item->grade))->map(function ($items) {
             $first = clone $items->first();
@@ -591,7 +486,63 @@ class StockMovementRepository extends BaseRepository
             $first->current_stock = round((float) $items->sum('current_stock'), 3);
 
             return $first;
-        })->filter(fn ($item) => abs((float) $item->current_stock) > 0.0001)->values();
+        });
+
+        // 5. Reconstruct dated order allocations for Unsorted stock that had not yet been loaded (OUT) as of $targetEndOfDay
+        $unsortedProductIds = $grouped
+            ->filter(fn ($item): bool => $item->grade === ProductGrade::Unsorted->value && (float) $item->current_stock > 0.0001)
+            ->pluck('product_id')
+            ->unique()
+            ->values();
+
+        if ($unsortedProductIds->isNotEmpty()) {
+            $allocDate = $targetDate ?? now()->toDateString();
+            $allocatedByProduct = ShopOrderItem::query()
+                ->join('shop_orders', 'shop_orders.id', '=', 'shop_order_items.shop_order_id')
+                ->when($warehouseId !== null, function ($q) use ($warehouseId): void {
+                    $q->join('products', 'products.id', '=', 'shop_order_items.product_id')
+                        ->where(fn ($w) => $w->where('products.default_warehouse_id', $warehouseId)->orWhereNull('products.default_warehouse_id'));
+                })
+                ->whereIn('shop_order_items.product_id', $unsortedProductIds)
+                ->whereNotExists(function ($sub): void {
+                    $sub->selectRaw('1')->from('stock_allocation_history')
+                        ->whereColumn('stock_allocation_history.shop_order_item_id', 'shop_order_items.id');
+                })
+                ->whereDate('shop_orders.business_date', $allocDate)
+                ->where('shop_orders.state', 'approved')
+                ->whereIn('shop_order_items.sorting_status', ['allocated', 'loaded'])
+                ->when($targetEndOfDay, fn ($q) => $q->where('shop_order_items.created_at', '<=', $targetEndOfDay))
+                ->whereNotExists(function ($sub) use ($targetEndOfDay): void {
+                    $sub->select(DB::raw(1))
+                        ->from('stock_movements')
+                        ->whereColumn('stock_movements.shop_order_item_id', 'shop_order_items.id')
+                        ->where('stock_movements.type', StockMovementType::Out->value)
+                        ->when($targetEndOfDay, fn ($q) => $q->where('stock_movements.created_at', '<=', $targetEndOfDay));
+                })
+                ->selectRaw('shop_order_items.product_id, SUM(shop_order_items.approved_qty) as approved_qty')
+                ->groupBy('shop_order_items.product_id')
+                ->pluck('approved_qty', 'shop_order_items.product_id');
+
+            foreach (app(StockAllocationHistory::class)->quantities($unsortedProductIds, $allocDate, $targetEndOfDay, $warehouseId) as $id => $quantity) {
+                $allocatedByProduct[$id] = (float) ($allocatedByProduct[$id] ?? 0.0) + $quantity;
+            }
+
+            if ($allocatedByProduct->isNotEmpty()) {
+                $grouped = $grouped->map(function ($item) use ($allocatedByProduct) {
+                    if ($item->grade === ProductGrade::Unsorted->value) {
+                        $allocQty = (float) ($allocatedByProduct[$item->product_id] ?? 0.0);
+                        if ($allocQty > 0.0001 && (float) $item->current_stock > 0.0001) {
+                            $deduct = min((float) $item->current_stock, $allocQty);
+                            $item->current_stock = round((float) $item->current_stock - $deduct, 3);
+                        }
+                    }
+
+                    return $item;
+                });
+            }
+        }
+
+        $grouped = $grouped->filter(fn ($item) => abs((float) $item->current_stock) > 0.0001)->values();
 
         return $grouped->sortBy(
             fn ($item): string => Product::sortableSku((string) ($item->product_sku ?? ''))

@@ -34,6 +34,7 @@ use App\Models\Warehouse;
 use App\Models\WarehouseCreditNote;
 use App\Models\WastageEntry;
 use App\Observers\PurchaserCacheInvalidationObserver;
+use App\Observers\StockAllocationHistoryObserver;
 use App\Observers\UserObserver;
 use App\Policies\CustomerPolicy;
 use App\Policies\GoodsReceivedPolicy;
@@ -109,6 +110,8 @@ class AppServiceProvider extends ServiceProvider
         $purchaserObserver = PurchaserCacheInvalidationObserver::class;
         ShopOrder::observe($purchaserObserver);
         ShopOrderItem::observe($purchaserObserver);
+        ShopOrder::observe(StockAllocationHistoryObserver::class);
+        ShopOrderItem::observe(StockAllocationHistoryObserver::class);
         ShopInvoice::observe($purchaserObserver);
         ShopInvoiceItem::observe($purchaserObserver);
         PurchaserCart::observe($purchaserObserver);

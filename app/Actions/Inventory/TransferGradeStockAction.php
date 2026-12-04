@@ -450,6 +450,19 @@ class TransferGradeStockAction
             'notes' => $transferNotes,
         ]);
 
+        // Record IN movement on destination Mixed batch at actual transfer time
+        StockMovement::create([
+            'batch_id' => $destinationBatch->id,
+            'product_id' => $destinationBatch->product_id,
+            'warehouse_id' => $destinationBatch->warehouse_id,
+            'created_by' => $userId,
+            'grade' => ProductGrade::Unsorted->value,
+            'type' => StockMovementType::In->value,
+            'quantity' => round($quantity, 3),
+            'cost_per_unit' => (float) $destinationBatch->cost_per_kg,
+            'notes' => "Transferred from batch {$lockedSource->reference} Grade {$sourceGrade->value} to Mixed",
+        ]);
+
         return [$lockedSource, $destinationBatch];
     }
 
@@ -525,25 +538,18 @@ class TransferGradeStockAction
                 ]);
             }
 
-            // Deduct from destination batch
-            if ($lockedDest->status === BatchStatus::Sorted) {
-                $inMovement = StockMovement::query()
-                    ->where('batch_id', $lockedDest->id)
-                    ->where('type', StockMovementType::In->value)
-                    ->first();
-
-                if ($inMovement) {
-                    $newInQty = round(max(0.0, (float) $inMovement->quantity - $quantityToReverse), 3);
-                    if ($newInQty <= 0.0001) {
-                        $inMovement->delete();
-                    } else {
-                        $inMovement->update([
-                            'quantity' => $newInQty,
-                            'updated_by' => $userId,
-                        ]);
-                    }
-                }
-            }
+            // Compensate destination batch via OUT movement without deleting/mutating posted history
+            StockMovement::create([
+                'batch_id' => $lockedDest->id,
+                'product_id' => $lockedDest->product_id,
+                'warehouse_id' => $lockedDest->warehouse_id,
+                'created_by' => $userId,
+                'grade' => $destGrade->value,
+                'type' => StockMovementType::Out->value,
+                'quantity' => round($quantityToReverse, 3),
+                'cost_per_unit' => (float) $lockedDest->cost_per_kg,
+                'notes' => "Reversed grade transfer from {$lockedDest->reference}",
+            ]);
 
             $newDestTotal = round(max(0.0, (float) $lockedDest->total_kg - $quantityToReverse), 3);
             if ($newDestTotal <= 0.0001) {
@@ -560,24 +566,28 @@ class TransferGradeStockAction
                 ]);
             }
 
-            // Restore source/parent batch
+            // Compensate OUT movement on source/parent batch via IN movement at reversal time
             $parentOutMovement = StockMovement::query()
                 ->where('batch_id', $lockedParent->id)
                 ->where('type', StockMovementType::Out->value)
                 ->where('notes', 'like', "%{$lockedDest->reference}%")
                 ->first();
 
-            if ($parentOutMovement) {
-                $newOutQty = round(max(0.0, (float) $parentOutMovement->quantity - $quantityToReverse), 3);
-                if ($newOutQty <= 0.0001) {
-                    $parentOutMovement->delete();
-                } else {
-                    $parentOutMovement->update([
-                        'quantity' => $newOutQty,
-                        'updated_by' => $userId,
-                    ]);
-                }
-            }
+            $sourceGradeVal = $parentOutMovement
+                ? ($parentOutMovement->grade instanceof ProductGrade ? $parentOutMovement->grade->value : (string) $parentOutMovement->grade)
+                : (ProductGrade::tryResolve($lockedParent->purchase_grade)?->value ?? ProductGrade::GradeA->value);
+
+            StockMovement::create([
+                'batch_id' => $lockedParent->id,
+                'product_id' => $lockedParent->product_id,
+                'warehouse_id' => $lockedParent->warehouse_id,
+                'created_by' => $userId,
+                'grade' => $sourceGradeVal,
+                'type' => StockMovementType::In->value,
+                'quantity' => round($quantityToReverse, 3),
+                'cost_per_unit' => (float) $lockedParent->cost_per_kg,
+                'notes' => "Restored {$sourceGradeVal} from reversal of {$lockedDest->reference}",
+            ]);
 
             $newParentTotal = round((float) $lockedParent->total_kg + $quantityToReverse, 3);
             $parentUpdates = [

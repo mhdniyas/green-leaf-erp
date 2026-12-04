@@ -21,6 +21,7 @@ use App\Models\ShopOrderItem;
 use App\Models\StockBatch;
 use App\Models\StockMovement;
 use App\Models\WarehouseCreditNote;
+use App\Models\WarehouseCreditNoteItem;
 use App\Models\WarehouseCreditNoteItemMovement;
 use App\Models\WastageEntry;
 use App\Services\Purchasing\PurchaserReadCacheService;
@@ -225,6 +226,13 @@ class StockLedgerService
                 ->groupBy('batch_id')
                 ->pluck('wasted', 'batch_id');
 
+            $inMap = DB::table('stock_movements')
+                ->whereIn('batch_id', $batchIds)
+                ->where('type', StockMovementType::In->value)
+                ->selectRaw('batch_id, SUM(quantity) as in_qty')
+                ->groupBy('batch_id')
+                ->pluck('in_qty', 'batch_id');
+
             $writeOffMap = DB::table('stock_movements')
                 ->whereIn('batch_id', $batchIds)
                 ->whereIn('type', [
@@ -272,8 +280,9 @@ class StockLedgerService
 
                 foreach ($batchesGroup as $batch) {
                     $bId = (int) $batch->id;
-                    $wasted = (float) ($wastageMap[$bId] ?? 0.0);
-                    $totalKg = (float) $batch->total_kg;
+                    $hasInMovement = isset($inMap[$bId]) && (float) $inMap[$bId] > 0.0001;
+                    $wasted = $hasInMovement ? 0.0 : (float) ($wastageMap[$bId] ?? 0.0);
+                    $totalKg = $hasInMovement ? (float) $inMap[$bId] : (float) $batch->total_kg;
 
                     $maxAllocatable = max(0.0, $totalKg - $wasted);
                     $allocatedForThisBatch = 0.0;
@@ -2105,6 +2114,32 @@ class StockLedgerService
             $sortedLots = $this->lockedSortedLotsForProduct($productId, $warehouseId, $targetGrade, $lockedBatchIds);
             $sortedPending = $this->pendingBatchesForProduct($productId, $warehouseId, $targetGrade)->values();
 
+            foreach ($sortedPending as $batch) {
+                $this->recordBatchReceiptIfMissing(
+                    $batch,
+                    $userId,
+                    $batch->parent_batch_id !== null
+                        ? $batch->created_at
+                        : ($batch->warehouse_confirmed_at ?? $batch->created_at),
+                );
+                foreach ($this->missingWastageMovements($batch) as $wastage) {
+                    $movement = new StockMovement([
+                        'batch_id' => $batch->id,
+                        'product_id' => $batch->product_id,
+                        'warehouse_id' => $batch->warehouse_id,
+                        'created_by' => $wastage->recorded_by,
+                        'grade' => ProductGrade::tryResolve($wastage->getRawOriginal('grade'))?->value ?? $targetGrade->value,
+                        'type' => StockMovementType::Wastage->value,
+                        'quantity' => (float) $wastage->quantity,
+                        'cost_per_unit' => (float) $wastage->cost_per_kg,
+                        'notes' => "Legacy wastage backfill [backfill:wastage:entry:{$wastage->id}]",
+                    ]);
+                    $movement->created_at = $wastage->created_at;
+                    $movement->updated_at = $wastage->created_at;
+                    $movement->save();
+                }
+            }
+
             $totalAvailable = round(
                 (float) $sortedLots->sum('available_quantity') +
                 (float) $sortedPending->sum(fn (StockBatch $b): float => $this->lockedPendingBatchAvailableQuantity($b)),
@@ -2280,22 +2315,40 @@ class StockLedgerService
             ->lockForUpdate()
             ->get(['type', 'quantity']);
 
-        $writeOffQuantity = 0.0;
-        $reversalQuantity = 0.0;
+        return $this->pendingBatchBalance($batch, $movements);
+    }
 
-        foreach ($movements as $mov) {
-            $movType = $mov->type instanceof StockMovementType ? $mov->type : StockMovementType::tryFrom((string) $mov->type);
-            $qty = (float) $mov->quantity;
-            if (in_array($movType, [StockMovementType::Out, StockMovementType::Sale, StockMovementType::Wastage, StockMovementType::Adjustment], true)) {
-                $writeOffQuantity += $qty;
-            } elseif ($movType === StockMovementType::SaleReversal) {
-                $reversalQuantity += $qty;
+    /** @param Collection<int, StockMovement> $movements */
+    private function pendingBatchBalance(StockBatch $batch, Collection $movements, bool $subtractAllocations = true): float
+    {
+        $hasReceipt = false;
+        $incoming = 0.0;
+        $outgoing = 0.0;
+        $wastage = 0.0;
+
+        foreach ($movements as $movement) {
+            $type = $movement->type;
+            $quantity = (float) $movement->quantity;
+            if ($type === StockMovementType::In) {
+                $hasReceipt = true;
+                $incoming += $quantity;
+            } elseif ($type === StockMovementType::SaleReversal) {
+                $incoming += $quantity;
+            } elseif ($type === StockMovementType::Wastage) {
+                $wastage += $quantity;
+            } elseif (in_array($type, [StockMovementType::Out, StockMovementType::Sale, StockMovementType::Adjustment], true)) {
+                $outgoing += $quantity;
             }
         }
 
-        $netWriteOff = max(0.0, $writeOffQuantity - $reversalQuantity);
+        if (! $hasReceipt) {
+            $incoming += (float) $batch->total_kg;
+            $wastage = max($wastage, (float) $batch->wastageEntries()->sum('quantity'));
+        }
 
-        return round(max(0.0, (float) $batch->remaining_qty - $netWriteOff), 3);
+        $allocated = $subtractAllocations ? (float) $batch->allocated_qty : 0.0;
+
+        return round(max(0.0, $incoming - $outgoing - $wastage - $allocated), 3);
     }
 
     private function availableQuantityInBatchForGrade(int $batchId, string $grade): float
@@ -2521,26 +2574,50 @@ class StockLedgerService
 
     private function pendingBatchAvailableQuantity(StockBatch $batch): float
     {
-        // Pending-batch remaining_qty is the established source for dispatches (already accounts for WastageEntry).
-        // Subtract net write-offs (Out, Sale, Adjustment minus SaleReversal).
-        $writeOffQuantity = (float) StockMovement::query()
-            ->where('batch_id', $batch->id)
-            ->whereIn('type', [
-                StockMovementType::Out->value,
-                StockMovementType::Sale->value,
-                StockMovementType::Wastage->value,
-                StockMovementType::Adjustment->value,
-            ])
-            ->sum('quantity');
+        return $this->pendingBatchBalance($batch, $batch->stockMovements()->get(['type', 'quantity']));
+    }
 
-        $reversalQuantity = (float) StockMovement::query()
-            ->where('batch_id', $batch->id)
-            ->where('type', StockMovementType::SaleReversal->value)
-            ->sum('quantity');
+    /**
+     * Find evidenced standalone losses that have not yet been posted to the stock ledger.
+     * Credit-note losses are represented by their linked, possibly split, FIFO movements.
+     *
+     * @return Collection<int, WastageEntry>
+     */
+    public function missingWastageMovements(StockBatch $batch): Collection
+    {
+        $entries = $batch->wastageEntries()
+            ->whereNotIn('id', WarehouseCreditNoteItem::query()->whereNotNull('wastage_entry_id')->select('wastage_entry_id'))
+            ->get()
+            ->reject(fn (WastageEntry $entry): bool => $entry->notes === "Auto-recorded from sorting batch {$batch->reference}");
+        $movements = $batch->stockMovements()
+            ->where('type', StockMovementType::Wastage->value)
+            ->whereNotIn('id', WarehouseCreditNoteItemMovement::query()->whereNotNull('stock_movement_id')->select('stock_movement_id'))
+            ->orderBy('id')->get()->keyBy('id');
+        $missing = collect();
 
-        $netWriteOff = max(0.0, $writeOffQuantity - $reversalQuantity);
+        foreach ($entries as $entry) {
+            $marker = "[backfill:wastage:entry:{$entry->id}]";
+            $matched = $movements->first(function (StockMovement $movement) use ($entry, $marker): bool {
+                return str_contains((string) $movement->notes, $marker)
+                    || (abs((float) $movement->quantity - (float) $entry->quantity) < 0.0001
+                        && ProductGrade::tryResolve($movement->getRawOriginal('grade')) === ProductGrade::tryResolve($entry->getRawOriginal('grade'))
+                        && $movement->getRawOriginal('created_at') === $entry->getRawOriginal('created_at')
+                        && (string) $movement->notes === (string) $entry->notes);
+            });
+            if ($matched !== null) {
+                $movements->forget($matched->id);
+            } else {
+                $missing->push($entry);
+            }
+        }
 
-        return round(max(0.0, (float) $batch->remaining_qty - $netWriteOff), 3);
+        if ($missing->isNotEmpty() && ($movements->isNotEmpty() || $missing->contains(fn (WastageEntry $entry): bool => $entry->created_at === null))) {
+            throw ValidationException::withMessages([
+                'stock' => 'Existing wastage needs ledger reconciliation before this operation can continue.',
+            ]);
+        }
+
+        return $missing;
     }
 
     private function negativeStockBatchForProduct(int $productId, int $userId, ?int $warehouseId = null, ?ProductGrade $grade = null): StockBatch
@@ -2909,5 +2986,62 @@ class StockLedgerService
             ],
             'is_fully_reconciled' => $allGradesReconciled && $totalReconciled,
         ];
+    }
+
+    /**
+     * Record the initial dated IN movement for a confirmed batch if one does not already exist.
+     */
+    public function recordBatchReceiptIfMissing(
+        StockBatch $batch,
+        ?int $userId = null,
+        mixed $occurredAt = null,
+        ?string $notes = null,
+    ): ?StockMovement {
+        if ($batch->warehouse_receive_pending || (float) $batch->total_kg <= 0.0001) {
+            return null;
+        }
+
+        $grade = ProductGrade::tryResolve($batch->purchase_grade)?->value ?? ProductGrade::Unsorted->value;
+
+        $existing = StockMovement::query()
+            ->where('batch_id', $batch->id)
+            ->where('type', StockMovementType::In->value)
+            ->where('grade', $grade)
+            ->first();
+
+        if ($existing !== null) {
+            return $existing;
+        }
+
+        $movement = new StockMovement([
+            'batch_id' => $batch->id,
+            'product_id' => $batch->product_id,
+            'warehouse_id' => $batch->warehouse_id,
+            'created_by' => $userId ?? $batch->warehouse_confirmed_by ?? $batch->created_by,
+            'grade' => $grade,
+            'type' => StockMovementType::In->value,
+            'quantity' => round((float) $batch->total_kg, 3),
+            'cost_per_unit' => (float) $batch->cost_per_kg,
+            'notes' => $notes ?? "Batch {$batch->reference} confirmed in warehouse",
+        ]);
+
+        if ($occurredAt !== null) {
+            $timestamp = Carbon::parse($occurredAt);
+            $movement->created_at = $timestamp;
+            $movement->updated_at = $timestamp;
+        }
+
+        $movement->save();
+
+        return $movement;
+    }
+
+    /**
+     * Compute remaining physical quantity on a batch from its dated movement ledger,
+     * falling back to total_kg minus write-offs for legacy batches without an IN movement.
+     */
+    public function batchLedgerAvailableQty(StockBatch $batch): float
+    {
+        return $this->pendingBatchBalance($batch, $batch->stockMovements()->get(['type', 'quantity']), false);
     }
 }

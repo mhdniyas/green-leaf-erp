@@ -12,6 +12,7 @@ use App\Models\StockBatch;
 use App\Models\StockMovement;
 use App\Models\User;
 use App\Models\WastageEntry;
+use App\Services\Inventory\StockLedgerService;
 use App\Services\Pricing\PriceBoardService;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -152,6 +153,15 @@ class ProcessPartialSegregationAction
 
             $sourceGradeVal = $lockedBatch->purchase_grade ?: 'U';
 
+            // Ensure legacy/factory pending batches have their initial IN movement before recording deductions
+            if ($lockedBatch->status === BatchStatus::Pending && ! $lockedBatch->warehouse_receive_pending) {
+                app(StockLedgerService::class)->recordBatchReceiptIfMissing(
+                    $lockedBatch,
+                    $userId,
+                    $lockedBatch->created_at,
+                );
+            }
+
             // Case A: Segregation to Unsellable Damage (Write-off)
             if ($targetGrade === ProductGrade::Damage && $immediateWriteOff) {
                 $damageNotes = $notes ?: "Damaged / unsellable write-off from batch {$lockedBatch->reference}";
@@ -172,27 +182,28 @@ class ProcessPartialSegregationAction
                     'notes' => $damageNotes,
                 ]);
 
-                // For sorted batches, decrement total_kg and record wastage movement
-                if ($lockedBatch->status === BatchStatus::Sorted) {
-                    StockMovement::create([
-                        'batch_id' => $lockedBatch->id,
-                        'product_id' => $lockedBatch->product_id,
-                        'warehouse_id' => $lockedBatch->warehouse_id,
-                        'created_by' => $userId,
-                        'grade' => $sourceGradeVal,
-                        'type' => StockMovementType::Wastage->value,
-                        'quantity' => round($quantity, 3),
-                        'cost_per_unit' => (float) $lockedBatch->cost_per_kg,
-                        'notes' => $damageNotes,
-                    ]);
+                // Record wastage movement on parent batch (both Pending and Sorted) for dated ledger
+                StockMovement::create([
+                    'batch_id' => $lockedBatch->id,
+                    'product_id' => $lockedBatch->product_id,
+                    'warehouse_id' => $lockedBatch->warehouse_id,
+                    'created_by' => $userId,
+                    'grade' => $sourceGradeVal,
+                    'type' => StockMovementType::Wastage->value,
+                    'quantity' => round($quantity, 3),
+                    'cost_per_unit' => (float) $lockedBatch->cost_per_kg,
+                    'notes' => $damageNotes,
+                ]);
 
+                // For sorted batches, decrement total_kg
+                if ($lockedBatch->status === BatchStatus::Sorted) {
                     $newParentTotal = round(max(0.0, (float) $lockedBatch->total_kg - $quantity), 3);
                     $lockedBatch->update([
                         'total_kg' => $newParentTotal,
                         'status' => $newParentTotal <= 0.0001 ? BatchStatus::Closed : $lockedBatch->status,
                     ]);
                 } else {
-                    // For pending batches, WastageEntry already decrements remaining_qty.
+                    // For pending batches, WastageEntry + Wastage movement decrement available qty.
                     // If available mixed is now 0, close the batch.
                     if ($lockedBatch->fresh()->available_mixed_qty <= 0.0001) {
                         $lockedBatch->update([
@@ -242,20 +253,20 @@ class ProcessPartialSegregationAction
                 $childNotes .= " [submission_id:{$clientSubmissionId}]";
             }
 
-            // If source batch was already sorted, record OUT movement on parent batch
-            if ($lockedBatch->status === BatchStatus::Sorted) {
-                StockMovement::create([
-                    'batch_id' => $lockedBatch->id,
-                    'product_id' => $lockedBatch->product_id,
-                    'warehouse_id' => $lockedBatch->warehouse_id,
-                    'created_by' => $userId,
-                    'grade' => $sourceGradeVal,
-                    'type' => StockMovementType::Out->value,
-                    'quantity' => round($quantity, 3),
-                    'cost_per_unit' => (float) $lockedBatch->cost_per_kg,
-                    'notes' => "Regraded {$quantity} kg to Grade {$targetGrade->value} (Batch {$childReference})",
-                ]);
-            }
+            // Always record OUT movement on parent batch (Pending or Sorted) for dated ledger
+            StockMovement::create([
+                'batch_id' => $lockedBatch->id,
+                'product_id' => $lockedBatch->product_id,
+                'warehouse_id' => $lockedBatch->warehouse_id,
+                'created_by' => $userId,
+                'grade' => $sourceGradeVal,
+                'type' => StockMovementType::Out->value,
+                'quantity' => round($quantity, 3),
+                'cost_per_unit' => (float) $lockedBatch->cost_per_kg,
+                'notes' => $lockedBatch->status === BatchStatus::Sorted
+                    ? "Regraded {$quantity} kg to Grade {$targetGrade->value} (Batch {$childReference})"
+                    : "Partially segregated {$quantity} kg to Grade {$targetGrade->value} (Batch {$childReference})",
+            ]);
 
             // Create segregated child batch in Sorted status
             $childBatch = StockBatch::create([
@@ -408,25 +419,21 @@ class ProcessPartialSegregationAction
                 ]);
             }
 
-            // Adjust or reduce the StockMovement IN on the child batch
-            $inMovement = StockMovement::query()
-                ->where('batch_id', $lockedChild->id)
-                ->where('type', StockMovementType::In->value)
-                ->first();
+            // Compensate StockMovement IN on the child batch without deleting/mutating posted history
+            $childGradeVal = ProductGrade::tryResolve($lockedChild->purchase_grade)?->value ?? ProductGrade::GradeA->value;
+            StockMovement::create([
+                'batch_id' => $lockedChild->id,
+                'product_id' => $lockedChild->product_id,
+                'warehouse_id' => $lockedChild->warehouse_id,
+                'created_by' => $userId,
+                'grade' => $childGradeVal,
+                'type' => StockMovementType::Out->value,
+                'quantity' => round($quantityToReverse, 3),
+                'cost_per_unit' => (float) $lockedChild->cost_per_kg,
+                'notes' => "Reversed partial segregation from {$lockedChild->reference}",
+            ]);
 
             $newChildTotal = round(max(0.0, (float) $lockedChild->total_kg - $quantityToReverse), 3);
-
-            if ($inMovement) {
-                $newInQty = round(max(0.0, (float) $inMovement->quantity - $quantityToReverse), 3);
-                if ($newInQty <= 0.0001) {
-                    $inMovement->delete();
-                } else {
-                    $inMovement->update([
-                        'quantity' => $newInQty,
-                        'updated_by' => $userId,
-                    ]);
-                }
-            }
 
             if ($newChildTotal <= 0.0001) {
                 $lockedChild->update([
@@ -442,24 +449,19 @@ class ProcessPartialSegregationAction
                 ]);
             }
 
-            // If parent batch had an OUT movement from regrading, reverse or adjust it
-            $parentOutMovement = StockMovement::query()
-                ->where('batch_id', $parentBatch->id)
-                ->where('type', StockMovementType::Out->value)
-                ->where('notes', 'like', "%{$lockedChild->reference}%")
-                ->first();
-
-            if ($parentOutMovement) {
-                $newOutQty = round(max(0.0, (float) $parentOutMovement->quantity - $quantityToReverse), 3);
-                if ($newOutQty <= 0.0001) {
-                    $parentOutMovement->delete();
-                } else {
-                    $parentOutMovement->update([
-                        'quantity' => $newOutQty,
-                        'updated_by' => $userId,
-                    ]);
-                }
-            }
+            // Compensate OUT movement on parent batch via IN movement at reversal time
+            $parentGradeVal = ProductGrade::tryResolve($parentBatch->purchase_grade)?->value ?? ProductGrade::Unsorted->value;
+            StockMovement::create([
+                'batch_id' => $parentBatch->id,
+                'product_id' => $parentBatch->product_id,
+                'warehouse_id' => $parentBatch->warehouse_id,
+                'created_by' => $userId,
+                'grade' => $parentGradeVal,
+                'type' => StockMovementType::In->value,
+                'quantity' => round($quantityToReverse, 3),
+                'cost_per_unit' => (float) $parentBatch->cost_per_kg,
+                'notes' => "Restored from reversal of {$lockedChild->reference}",
+            ]);
 
             // Restore parent batch total_kg and status
             $newParentTotal = round((float) $parentBatch->total_kg + $quantityToReverse, 3);
@@ -527,21 +529,22 @@ class ProcessPartialSegregationAction
             /** @var StockBatch $parentBatch */
             $parentBatch = StockBatch::query()->whereKey($lockedWastage->batch_id)->lockForUpdate()->firstOrFail();
 
-            // Reverse wastage stock movement if present on sorted batch
-            $wastageMovement = StockMovement::query()
-                ->where('batch_id', $parentBatch->id)
-                ->where('type', StockMovementType::Wastage->value)
-                ->latest('id')
-                ->first();
+            // Compensate wastage stock movement via IN movement without deleting posted history
+            $wastageGrade = ProductGrade::tryResolve($lockedWastage->grade)?->value
+                ?? ProductGrade::tryResolve($parentBatch->purchase_grade)?->value
+                ?? ProductGrade::Unsorted->value;
 
-            if ($wastageMovement) {
-                $newWastageQty = round(max(0.0, (float) $wastageMovement->quantity - $quantityToReverse), 3);
-                if ($newWastageQty <= 0.0001) {
-                    $wastageMovement->delete();
-                } else {
-                    $wastageMovement->update(['quantity' => $newWastageQty]);
-                }
-            }
+            StockMovement::create([
+                'batch_id' => $parentBatch->id,
+                'product_id' => $parentBatch->product_id,
+                'warehouse_id' => $parentBatch->warehouse_id,
+                'created_by' => $userId,
+                'grade' => $wastageGrade,
+                'type' => StockMovementType::In->value,
+                'quantity' => round($quantityToReverse, 3),
+                'cost_per_unit' => (float) $parentBatch->cost_per_kg,
+                'notes' => "Reversed damage write-off #{$lockedWastage->id}",
+            ]);
 
             $newWastageTotal = round(max(0.0, (float) $lockedWastage->quantity - $quantityToReverse), 3);
             if ($newWastageTotal <= 0.0001) {
