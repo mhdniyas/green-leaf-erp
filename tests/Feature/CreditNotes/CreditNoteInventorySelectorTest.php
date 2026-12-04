@@ -254,8 +254,11 @@ class CreditNoteInventorySelectorTest extends TestCase
         $this->assertSame('Keep me intact', $restoredCancel['form_state']['notes']);
     }
 
-    public function test_warehouse_credit_note_isolates_warehouse_stock_and_respects_in_out_eligibility(): void
+    public function test_warehouse_credit_note_stock_uses_selected_warehouse_for_display_sort_and_filter(): void
     {
+        $this->withoutVite();
+        $this->travelTo(now()->setDate(2026, 12, 4)->setTime(10, 0));
+        $this->admin->givePermissionTo(Permission::findOrCreate('inventory.product.view'));
         $inStock = Product::factory()->create(['category_id' => $this->catVeg->id, 'name' => 'Carrot', 'sku' => '001', 'is_active' => true]);
         $zeroStock = Product::factory()->create(['category_id' => $this->catVeg->id, 'name' => 'Beetroot', 'sku' => '002', 'is_active' => true]);
 
@@ -271,6 +274,7 @@ class CreditNoteInventorySelectorTest extends TestCase
         StockMovement::create([
             'product_id' => $inStock->id,
             'batch_id' => $batchA->id,
+            'warehouse_id' => $this->warehouseA->id,
             'type' => StockMovementType::In,
             'grade' => 'A',
             'quantity' => 25,
@@ -289,10 +293,23 @@ class CreditNoteInventorySelectorTest extends TestCase
         StockMovement::create([
             'product_id' => $zeroStock->id,
             'batch_id' => $batchB->id,
+            'warehouse_id' => $this->warehouseB->id,
             'type' => StockMovementType::In,
             'grade' => 'A',
             'quantity' => 99,
             'cost_per_unit' => 15,
+            'created_by' => $this->admin->id,
+        ]);
+
+        $this->travel(1)->day();
+        StockMovement::create([
+            'product_id' => $inStock->id,
+            'batch_id' => $batchA->id,
+            'warehouse_id' => $this->warehouseA->id,
+            'type' => StockMovementType::In,
+            'grade' => 'A',
+            'quantity' => 10,
+            'cost_per_unit' => 20,
             'created_by' => $this->admin->id,
         ]);
 
@@ -303,12 +320,12 @@ class CreditNoteInventorySelectorTest extends TestCase
                 'return_url' => route('admin.cashbook.warehouse-credit-notes.create', [], false),
                 'context' => [
                     'warehouse_id' => $this->warehouseA->id,
-                    'movement_direction' => 'in',
+                    'movement_direction' => 'out',
                     'reason' => 'return',
                 ],
                 'form_state' => [
                     'warehouse_id' => $this->warehouseA->id,
-                    'movement_direction' => 'in',
+                    'movement_direction' => 'out',
                     'reason' => 'return',
                     'rows' => [],
                 ],
@@ -323,24 +340,36 @@ class CreditNoteInventorySelectorTest extends TestCase
         )->assertOk();
 
         $items = collect($allRes->json('items'))->keyBy('id');
-        $this->assertEquals(25.0, (float) $items[$inStock->id]['available_stock']);
+        $this->assertEquals(35.0, (float) $items[$inStock->id]['available_stock']);
         $this->assertSame($this->warehouseA->name, $items[$inStock->id]['warehouse_stocks'][0]['warehouse_name']);
 
-        // Unfiltered across warehouses: shows Warehouse B's 99kg with its warehouse attribution
-        $this->assertEquals(99.0, (float) $items[$zeroStock->id]['available_stock']);
-        $this->assertSame($this->warehouseB->name, $items[$zeroStock->id]['warehouse_stocks'][0]['warehouse_name']);
+        $this->assertEquals(0.0, (float) $items[$zeroStock->id]['available_stock']);
+        $this->assertSame([], $items[$zeroStock->id]['warehouse_stocks']);
 
-        // In-stock filter returns both in-stock products across warehouses
+        $sorted = $this->getJson(route('admin.cashbook.credit-notes.inventory-selector.products', [
+            'token' => $token,
+            'sort_by' => 'stock',
+            'sort_dir' => 'desc',
+        ]))->assertOk();
+        $this->assertSame([$inStock->id, $zeroStock->id], array_column($sorted->json('items'), 'id'));
+
         $inStockRes = $this->actingAs($this->admin)->getJson(
             route('admin.cashbook.credit-notes.inventory-selector.products', [
                 'token' => $token,
                 'stock_filter' => 'in_stock',
             ])
         )->assertOk();
-        $this->assertCount(2, $inStockRes->json('items'));
+        $this->assertSame([$inStock->id], array_column($inStockRes->json('items'), 'id'));
 
-        // Zero stock movements created during selection
-        $this->assertSame(2, StockMovement::count());
+        $report = $this->get(route('inventory.stock.index', [
+            'date' => '2026-12-04',
+            'warehouse_id' => $this->warehouseA->id,
+        ]))->assertOk()->assertSee('Stock as of 04 Dec 2026');
+        $reportStock = $report->viewData('stock')->getCollection();
+        $this->assertEquals(25.0, $reportStock[$inStock->id]->sum('current_stock'));
+        $this->assertFalse($reportStock->has($zeroStock->id));
+
+        $this->assertSame(3, StockMovement::count());
     }
 
     public function test_purchase_credit_note_restricts_to_vendor_related_products_and_rejects_unrelated(): void
@@ -385,6 +414,58 @@ class CreditNoteInventorySelectorTest extends TestCase
             route('admin.cashbook.credit-notes.inventory-selector.commit', ['token' => $token]),
             ['product_ids' => [$unrelatedProduct->id]]
         )->assertSessionHasErrors('product_ids');
+    }
+
+    public function test_purchase_credit_note_damage_shows_stock_only_in_an_authorized_warehouse(): void
+    {
+        $buyer = User::factory()->create();
+        $buyer->assignRole('accounts');
+        $buyer->givePermissionTo('cashbook.reconciliation.manage');
+        $buyer->warehouses()->attach($this->warehouseA);
+        $product = Product::factory()->create(['is_active' => true]);
+        DB::table('product_supplier')->insert([
+            'product_id' => $product->id,
+            'supplier_id' => $this->supplier->id,
+        ]);
+
+        foreach ([[$this->warehouseA, 10], [$this->warehouseB, 90]] as [$warehouse, $quantity]) {
+            $batch = StockBatch::factory()->create([
+                'product_id' => $product->id,
+                'warehouse_id' => $warehouse->id,
+                'status' => BatchStatus::Sorted,
+                'warehouse_receive_pending' => false,
+            ]);
+            StockMovement::factory()->create([
+                'batch_id' => $batch->id,
+                'product_id' => $product->id,
+                'warehouse_id' => $warehouse->id,
+                'type' => StockMovementType::In,
+                'grade' => 'B',
+                'quantity' => $quantity,
+            ]);
+        }
+
+        $prepareUrl = route('admin.cashbook.credit-notes.inventory-selector.prepare');
+        $payload = [
+            'module' => 'purchase',
+            'return_url' => route('admin.cashbook.finance.purchase.vendors.credit-notes.create', $this->supplier, false),
+            'context' => [
+                'supplier_id' => $this->supplier->id,
+                'inventory_action' => 'damage',
+                'deduct_stock_for_damage' => true,
+                'warehouse_id' => $this->warehouseB->id,
+            ],
+            'form_state' => ['items' => []],
+        ];
+        $this->actingAs($buyer)->postJson($prepareUrl, $payload)->assertForbidden();
+
+        $payload['context']['warehouse_id'] = $this->warehouseA->id;
+        $token = $this->postJson($prepareUrl, $payload)->assertOk()->json('token');
+        $this->getJson(route('admin.cashbook.credit-notes.inventory-selector.products', ['token' => $token]))
+            ->assertOk()
+            ->assertJsonPath('items.0.available_stock', 10)
+            ->assertJsonPath('items.0.grade_stock.B', 10)
+            ->assertJsonPath('items.0.warehouse_stocks.0.warehouse_id', $this->warehouseA->id);
     }
 
     public function test_cross_user_token_isolation_and_finalized_credit_note_protection(): void

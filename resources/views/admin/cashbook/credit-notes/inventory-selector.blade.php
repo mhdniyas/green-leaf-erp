@@ -219,13 +219,18 @@
                         </th>
                         <th class="w-44 px-3 py-2.5">
                             <button type="button" @click="toggleSort('warehouse')" class="inline-flex items-center gap-1 hover:text-slate-900">
-                                <span>Warehouse</span>
+                                <span>Default Warehouse</span>
                                 <span class="text-[10px]" x-text="sortIndicator('warehouse')"></span>
                             </button>
                         </th>
                         <th class="w-44 px-3 py-2.5 text-right" x-show="showStock" x-cloak>
                             <button type="button" @click="toggleSort('stock')" class="inline-flex items-center gap-1 hover:text-slate-900">
-                                <span>Available Stock</span>
+                                <span>
+                                    Available now
+                                    @if (! empty($context['warehouse_name']) && ($context['movement_direction'] ?? null) !== 'in')
+                                        in {{ $context['warehouse_name'] }}
+                                    @endif
+                                </span>
                                 <span class="text-[10px]" x-text="sortIndicator('stock')"></span>
                             </button>
                         </th>
@@ -497,8 +502,8 @@
                     name: 'Product Name',
                     unit: 'Unit',
                     category: 'Category',
-                    warehouse: 'Warehouse',
-                    stock: 'Available Stock',
+                    warehouse: 'Default Warehouse',
+                    stock: 'Available now',
                 };
                 return `${labels[this.sortBy] || 'Product Code'} (${this.sortDir.toUpperCase()})`;
             },

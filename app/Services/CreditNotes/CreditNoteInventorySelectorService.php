@@ -88,7 +88,7 @@ class CreditNoteInventorySelectorService
      */
     public function queryProducts(User $user, string $module, array $context, array $filters): array
     {
-        $this->authorizeAndResolveContext($user, $module, $context);
+        $context = $this->authorizeAndResolveContext($user, $module, $context);
 
         $search = trim((string) ($filters['q'] ?? ''));
         $categoryId = ! empty($filters['category_id']) ? (int) $filters['category_id'] : null;
@@ -103,7 +103,9 @@ class CreditNoteInventorySelectorService
         $page = max(1, (int) ($filters['page'] ?? 1));
 
         $showStock = (bool) ($context['show_stock'] ?? false);
-        $warehouseId = ! empty($context['warehouse_id']) ? (int) $context['warehouse_id'] : null;
+        $stockWarehouseId = ($context['movement_direction'] ?? null) === 'in'
+            ? null
+            : ($context['warehouse_id'] ?? null);
 
         $sortBy = (string) ($filters['sort_by'] ?? 'sku');
         if (! in_array($sortBy, self::ALLOWED_SORT_COLUMNS, true)) {
@@ -151,7 +153,7 @@ class CreditNoteInventorySelectorService
         if ($showStock && ($sortBy === 'stock' || $stockFilter === 'in_stock')) {
             $allRows = (clone $baseQuery)->get();
             $allIds = $allRows->pluck('id')->map(fn ($id): int => (int) $id)->all();
-            $stockResult = $this->resolveAllWarehousesStockForProducts($allIds);
+            $stockResult = $this->resolveCatalogStockForProducts($allIds, $user, $stockWarehouseId);
             $stockMap = $stockResult['map'];
             $warehouseStocksMap = $stockResult['by_warehouse'];
             $stockFailed = $stockResult['failed'];
@@ -237,7 +239,7 @@ class CreditNoteInventorySelectorService
         $stockMap = [];
         $warehouseStocksMap = [];
         if ($showStock && ! empty($pageProductIds)) {
-            $stockResult = $this->resolveAllWarehousesStockForProducts($pageProductIds);
+            $stockResult = $this->resolveCatalogStockForProducts($pageProductIds, $user, $stockWarehouseId);
             $stockMap = $stockResult['map'];
             $warehouseStocksMap = $stockResult['by_warehouse'];
             $stockFailed = $stockResult['failed'];
@@ -408,15 +410,15 @@ class CreditNoteInventorySelectorService
         abort_unless($hasAccess, 403, 'Unauthorized.');
 
         $warehouseId = (int) ($input['warehouse_id'] ?? 0);
+        $canAccessWarehouse = $user->isMainAdmin()
+            || $user->hasRole('admin')
+            || $user->canAccessWarehouse($warehouseId);
+        abort_unless($canAccessWarehouse, 403, 'Unauthorized warehouse access.');
+
         $warehouse = Warehouse::query()->where('is_active', true)->find($warehouseId);
         if (! $warehouse) {
             throw ValidationException::withMessages(['warehouse_id' => 'Please select a valid active warehouse before opening Add from Inventory.']);
         }
-
-        $canAccessWarehouse = $user->isMainAdmin()
-            || $user->hasRole('admin')
-            || $user->canAccessWarehouse((int) $warehouse->id);
-        abort_unless($canAccessWarehouse, 403, 'Unauthorized warehouse access.');
 
         $creditNoteUuid = ! empty($input['credit_note_uuid']) ? (string) $input['credit_note_uuid'] : null;
         if ($creditNoteUuid !== null) {
@@ -493,11 +495,21 @@ class CreditNoteInventorySelectorService
         $deductStockForDamage = filter_var($input['deduct_stock_for_damage'] ?? true, FILTER_VALIDATE_BOOLEAN);
 
         $warehouseId = ! empty($input['warehouse_id']) ? (int) $input['warehouse_id'] : null;
-        if ($warehouseId !== null && ! Warehouse::query()->where('is_active', true)->whereKey($warehouseId)->exists()) {
-            $warehouseId = null;
+        $deductsStock = $inventoryAction === 'out' || ($inventoryAction === 'damage' && $deductStockForDamage);
+        $warehouse = null;
+        if ($warehouseId !== null) {
+            if ($deductsStock) {
+                abort_unless(
+                    $user->isMainAdmin() || $user->hasRole('admin') || $user->canAccessWarehouse($warehouseId),
+                    403,
+                    'Unauthorized warehouse access.'
+                );
+            }
+
+            $warehouse = Warehouse::query()->where('is_active', true)->find($warehouseId);
         }
 
-        $showStock = $warehouseId !== null && ($inventoryAction === 'out' || ($inventoryAction === 'damage' && $deductStockForDamage));
+        $showStock = $warehouse !== null && $deductsStock;
 
         $directionLabel = match ($inventoryAction) {
             'in' => 'Stock IN',
@@ -515,7 +527,8 @@ class CreditNoteInventorySelectorService
             'purchase_invoice_id' => $purchaseInvoiceId,
             'inventory_action' => $inventoryAction,
             'deduct_stock_for_damage' => $deductStockForDamage,
-            'warehouse_id' => $warehouseId,
+            'warehouse_id' => $warehouse?->id,
+            'warehouse_name' => $warehouse?->name,
             'context_label' => "Vendor: {$supplier->name}",
             'direction_label' => $directionLabel,
             'show_stock' => $showStock,
@@ -871,7 +884,7 @@ class CreditNoteInventorySelectorService
     }
 
     /**
-     * Resolve stock availability across all active warehouses (without single-warehouse filtering).
+     * Resolve stock availability in the selected warehouse or across authorized warehouses for stock in.
      *
      * @param  list<int>  $productIds
      * @return array{
@@ -880,15 +893,21 @@ class CreditNoteInventorySelectorService
      *     failed: bool
      * }
      */
-    private function resolveAllWarehousesStockForProducts(array $productIds): array
+    private function resolveCatalogStockForProducts(array $productIds, User $user, ?int $warehouseId): array
     {
         if (empty($productIds)) {
             return ['map' => [], 'by_warehouse' => [], 'failed' => false];
         }
 
         try {
-            $warehouses = Warehouse::query()
-                ->where('is_active', true)
+            $warehouseQuery = Warehouse::query()->where('is_active', true);
+            if ($warehouseId !== null) {
+                $warehouseQuery->whereKey($warehouseId);
+            } elseif (! $user->isMainAdmin() && ! $user->hasRole('admin') && ! $user->hasAllWarehouseAccess()) {
+                $warehouseQuery->whereIn('id', $user->warehouses()->pluck('warehouses.id'));
+            }
+
+            $warehouses = $warehouseQuery
                 ->orderBy('id')
                 ->get(['id', 'name']);
 
@@ -924,7 +943,8 @@ class CreditNoteInventorySelectorService
 
             return ['map' => $map, 'by_warehouse' => $byWarehouse, 'failed' => false];
         } catch (\Throwable $e) {
-            Log::warning('CreditNoteInventorySelector: failed to resolve all-warehouse stock', [
+            Log::warning('CreditNoteInventorySelector: failed to resolve catalog stock', [
+                'warehouse_id' => $warehouseId,
                 'product_count' => count($productIds),
                 'error' => $e->getMessage(),
             ]);

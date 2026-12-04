@@ -1,5 +1,6 @@
 <div class="mb-3 flex items-center justify-between text-xs font-bold text-slate-500">
     <span>
+        Stock as of {{ \Carbon\Carbon::parse($date)->format('d M Y') }} ·
         @if($stock->total() > 0)
             Showing {{ $stock->firstItem() }}–{{ $stock->lastItem() }} of <strong class="text-slate-900">{{ $stock->total() }}</strong> {{ \Illuminate\Support\Str::plural('product', $stock->total()) }}
         @else
