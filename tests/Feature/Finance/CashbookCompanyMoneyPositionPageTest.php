@@ -260,7 +260,7 @@ class CashbookCompanyMoneyPositionPageTest extends TestCase
 
         $response = $this->actingAs($this->admin)->get(route('admin.cashbook.bank-accounts.show', $this->hdfcBank->id));
 
-        $targetDetailUrl = route('admin.cashbook.transaction.show', $card['transaction']->id);
+        $targetDetailUrl = route('admin.cashbook.transaction.show', $card['transaction']);
 
         $response->assertOk()
             ->assertSee('HDFC Bank')
@@ -292,9 +292,10 @@ class CashbookCompanyMoneyPositionPageTest extends TestCase
         $response = $this->actingAs($this->admin)->get(route('admin.cashbook.bank-accounts.statement', [
             'account' => $this->hdfcBank->id,
             'tab' => 'needs_verification',
+            'month' => '2026-08',
         ]));
 
-        $targetDetailUrl = route('admin.cashbook.transaction.show', $card['transaction']->id);
+        $targetDetailUrl = route('admin.cashbook.transaction.show', $card['transaction']);
 
         $response->assertOk()
             ->assertSee('All')

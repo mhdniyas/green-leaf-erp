@@ -159,8 +159,9 @@ class AdminShopReportsTest extends TestCase
         $responseCreditNotes = $this->actingAs($this->admin)->get(route('admin.cashbook.reports.shops.credit-notes'));
         $responseCreditNotes->assertOk();
         $responseCreditNotes->assertSee('Shop Credit Notes');
-        $responseCreditNotes->assertSee('Approved Credits');
-        $responseCreditNotes->assertSee('Approved Debits');
+        $responseCreditNotes->assertSeeText('Finalized Credits');
+        $responseCreditNotes->assertSeeText('Applied Credit');
+        $responseCreditNotes->assertSeeText('Unapplied Credit');
     }
 
     /**
@@ -253,7 +254,7 @@ class AdminShopReportsTest extends TestCase
     /**
      * 5. Credit Notes report displays summaries and correctly distinguishes Credit and Debit.
      */
-    public function test_credit_notes_report_displays_summaries_and_distinguishes_types(): void
+    public function test_credit_register_summarizes_available_credit_and_preserves_legacy_debit_rows(): void
     {
         $today = today()->toDateString();
         $invoice = $this->createInvoice($this->shopA, 'INV-2001', 12000.0, $today);
@@ -276,7 +277,7 @@ class AdminShopReportsTest extends TestCase
 
         // Distinguish Credit and Debit
         $response->assertSee('Credit');
-        $response->assertSee('Debit');
+        $this->assertSame('debit', $response->viewData('creditNotes')->firstWhere('credit_note_number', 'SCN-202')->direction->value);
 
         // Summary calculations:
         // Total notes: 4
@@ -287,8 +288,9 @@ class AdminShopReportsTest extends TestCase
         $response->assertViewHas('summary', function (array $summary): bool {
             return $summary['total_count'] === 4
                 && $summary['approved_credits'] === 800.0
-                && $summary['approved_debits'] === 300.0
-                && $summary['net_adjustment'] === -500.0
+                && $summary['finalized_credit_amount'] === 800.0
+                && $summary['applied_credit_amount'] === 0.0
+                && $summary['unapplied_credit_amount'] === 800.0
                 && $summary['draft_count'] === 1;
         });
     }

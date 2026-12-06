@@ -338,12 +338,29 @@ class PurchaseProductFilterTest extends TestCase
                 'product_filter' => $filter->uuid,
             ]));
 
-        // Total purchase should ONLY reflect the matching line item (₹300.00), not the full invoice ₹1,000.00
+        // Filtered aggregates use the matching line while bill detail retains the original items.
         $response->assertOk()
             ->assertSee('₹300.00')
-            ->assertDontSee('₹1,000.00')
-            ->assertDontSee('₹700.00')
             ->assertSee($mixedInvoice->invoice_number);
+
+        $dashboard = $response->viewData('dashboard');
+        $this->assertSame(300.0, (float) $dashboard['summary']->total_purchase);
+        $this->assertSame(300.0, (float) $dashboard['summary']->cash_purchase);
+        $this->assertSame(0.0, (float) $dashboard['summary']->credit_purchase);
+        $this->assertSame(1, (int) $dashboard['summary']->invoice_count);
+        $this->assertSame(1, $dashboard['bills']->total());
+        $bill = $dashboard['bills']->first();
+        $this->assertSame($mixedInvoice->id, (int) $bill->invoice_id);
+        $this->assertSame(300.0, (float) $bill->total_purchase);
+        $this->assertSame(300.0, (float) $dashboard['recentPurchases']->first()->total_purchase);
+        $this->assertSame(300.0, (float) $dashboard['allVendors']->first()->total_purchase);
+
+        $originalItems = $bill->items->keyBy('product_name');
+        $this->assertCount(2, $originalItems);
+        $this->assertSame(300.0, (float) $originalItems['Tomato']->line_total);
+        $this->assertSame(700.0, (float) $originalItems['Apple']->line_total);
+        $this->assertSame(1000.0, (float) $originalItems->sum('line_total'));
+        $this->assertSame(1000.0, (float) $mixedInvoice->fresh()->amount);
     }
 
     public function test_invalid_uuid_returns_validation_error(): void

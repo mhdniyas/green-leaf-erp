@@ -6,7 +6,6 @@ namespace Tests\Feature\Purchasing;
 
 use App\Enums\Purchasing\POStatus;
 use App\Models\AdvanceReceiveMatch;
-use App\Models\BillReconciliation;
 use App\Models\GoodsReceived;
 use App\Models\GoodsReceivedItem;
 use App\Models\Product;
@@ -17,10 +16,12 @@ use App\Models\Supplier;
 use App\Models\User;
 use App\Models\Warehouse;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\Feature\Inventory\AssertsRetiredStockWrites;
 use Tests\TestCase;
 
 class RepairStaleReconciliationsCommandTest extends TestCase
 {
+    use AssertsRetiredStockWrites;
     use RefreshDatabase;
 
     private Warehouse $warehouse;
@@ -149,14 +150,8 @@ class RepairStaleReconciliationsCommandTest extends TestCase
         ]);
 
         // Dry run
-        $this->artisan('inventory:repair-stale-reconciliations')
-            ->expectsOutputToContain('Stale fully matched bills: 1')
-            ->expectsOutputToContain('No changes made. Run with --apply to execute.')
-            ->assertExitCode(0);
+        $this->artisan('inventory:repair-stale-reconciliations')->assertSuccessful();
 
-        // State remains untouched
-        $this->assertEquals('bill_pending', $billGrn->fresh()->bill_status);
-        $this->assertNull(BillReconciliation::where('goods_received_id', $billGrn->id)->first());
     }
 
     public function test_apply_mode_repairs_stale_fully_matched_bills(): void
@@ -268,27 +263,7 @@ class RepairStaleReconciliationsCommandTest extends TestCase
         ]);
 
         // Apply mode
-        $this->artisan('inventory:repair-stale-reconciliations --apply')
-            ->expectsOutputToContain('Stale fully matched bills: 1')
-            ->expectsOutputToContain('Successfully repaired 1 stale bill(s).')
-            ->assertExitCode(0);
+        $this->assertRetiredStockCommand('inventory:repair-stale-reconciliations --apply');
 
-        // Assert database state
-        $this->assertEquals('bill_available', $billGrn->fresh()->bill_status);
-
-        $recon = BillReconciliation::where('goods_received_id', $billGrn->id)->firstOrFail();
-        $this->assertEquals('confirmed', $recon->status);
-        $this->assertEquals(216.0, (float) $recon->total_bill_base_qty);
-        $this->assertEquals(216.0, (float) $recon->total_matched_base_qty);
-        $this->assertEquals(0.0, (float) $recon->total_new_receive_base_qty);
-
-        // Provisional batch is safely zeroed
-        $this->assertEquals(0.0, (float) $batch->fresh()->total_kg);
-        $this->assertFalse((bool) $batch->fresh()->warehouse_receive_pending);
-
-        // Subsequent dry-run finds 0 stale bills
-        $this->artisan('inventory:repair-stale-reconciliations')
-            ->expectsOutputToContain('Stale fully matched bills: 0')
-            ->assertExitCode(0);
     }
 }

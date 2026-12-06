@@ -361,16 +361,22 @@ class CashbookPurchaserFinanceTest extends TestCase
         ]);
         $legacyDetail->assertRedirect($detailUrl);
 
-        $detail = $this->actingAs($this->admin)->get($detailUrl);
+        $detail = $this->actingAs($this->admin)->get($detailUrl.'&month=2026-08');
         $detail->assertOk();
         $detail->assertSee('50,000.00');
         $detail->assertSee('10,538.00');
         $detail->assertSee('39,462.00');
         $detail->assertSee('13,500.00');
-        $detail->assertSee('CASH-BILL-001');
-        $detail->assertSee('CREDIT-BILL-001');
-        $detail->assertSee('Cash');
-        $detail->assertSee('Credit');
+        $summary = $detail->viewData('financeSummary');
+        $this->assertSame(13500.0, $summary['credit_purchases']);
+        $this->assertSame(10538.0, $summary['cash_used']);
+        $this->assertSame(39462.0, $summary['remaining_advance']);
+        $invoices = PurchaseInvoice::query()->where('supplier_id', $this->supplier->id)->get();
+        $this->assertCount(4, $invoices);
+        foreach ($invoices as $originalInvoice) {
+            $this->actingAs($this->admin)->get(route('purchasing.invoices.show', $originalInvoice))
+                ->assertOk()->assertSee($originalInvoice->invoice_number);
+        }
 
         $vendorCredit = $this->actingAs($this->admin)->get(route('admin.cashbook.finance.vendor-credit.show', $this->supplier));
         $vendorCredit->assertOk();
@@ -426,12 +432,14 @@ class CashbookPurchaserFinanceTest extends TestCase
             ]);
         }
 
+        DB::flushQueryLog();
         DB::enableQueryLog();
         $summary = $this->actingAs($this->admin)->get(route('admin.cashbook.finance.purchase.purchasers', ['period' => 'month']));
         $summary->assertOk();
         $summaryQueries = count(DB::getQueryLog());
         DB::disableQueryLog();
 
+        DB::flushQueryLog();
         DB::enableQueryLog();
         $detail = $this->actingAs($this->admin)->get(route('admin.cashbook.finance.purchase.purchasers.show', [
             'purchaser' => $this->purchaser->public_uuid,

@@ -69,13 +69,15 @@ class ShopPurchasingCoreTest extends TestCase
             'name' => 'Green Valley Farms',
         ]);
 
+        $this->shop->suppliers()->attach($this->supplier->id, ['is_active' => true]);
+
         $this->product = Product::factory()->create([
             'name' => 'Fresh Tomatoes',
             'unit' => 'kg',
         ]);
 
         $this->cashPurchaseType = LedgerEntryType::firstOrCreate(
-            ['code' => 'vendor_purchase'],
+            ['code' => 'vendor_purchase_cash'],
             [
                 'name' => 'Vendor Purchase',
                 'category' => 'expense',
@@ -91,6 +93,8 @@ class ShopPurchasingCoreTest extends TestCase
                 'enabled' => true,
                 'display_name' => 'Vendor Purchase',
                 'default_funding_source' => 'sales',
+                'is_vendor_purchase' => true,
+                'vendor_purchase_payment_type' => 'cash',
                 'edit_policy' => 'past_days_allowed',
                 'include_in_expense' => true,
                 'effective_from' => '2026-01-01',
@@ -119,13 +123,12 @@ class ShopPurchasingCoreTest extends TestCase
         $responseJson = $this->actingAs($disabledUser)->getJson(route('shop-owner.purchasing.index'));
         $responseJson->assertForbidden();
 
-        // Web GET requests are redirected to dashboard with error banner per bootstrap exception handler
+        // Disabled purchasing is forbidden for web requests as well as JSON requests.
         $response = $this->actingAs($disabledUser)->get(route('shop-owner.purchasing.index'));
-        $response->assertRedirect(route('dashboard'));
-        $response->assertSessionHas('error');
+        $response->assertForbidden();
 
         $createResponse = $this->actingAs($disabledUser)->get(route('shop-owner.purchasing.create'));
-        $createResponse->assertRedirect(route('dashboard'));
+        $createResponse->assertForbidden();
 
         // Direct POST mutations are blocked with 403 Forbidden
         $storeResponse = $this->actingAs($disabledUser)->post(route('shop-owner.purchasing.store'), [

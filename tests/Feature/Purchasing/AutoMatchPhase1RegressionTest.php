@@ -21,10 +21,12 @@ use App\Services\Purchasing\WarehouseReceiptReadScope;
 use Database\Seeders\RolePermissionSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Str;
+use Tests\Feature\Inventory\AssertsRetiredStockWrites;
 use Tests\TestCase;
 
 class AutoMatchPhase1RegressionTest extends TestCase
 {
+    use AssertsRetiredStockWrites;
     use RefreshDatabase;
 
     private User $adminUser;
@@ -179,7 +181,7 @@ class AutoMatchPhase1RegressionTest extends TestCase
         $reconService = app(AdvanceReceiveReconciliationService::class);
 
         // First match: 196 kg
-        $reconService->reconcileExistingGrn(
+        $this->assertRetiredStockAction(fn () => $reconService->reconcileExistingGrn(
             grn: $billGrn,
             items: [$billItem->id => ['received_qty' => 216.0]],
             advanceMatches: [
@@ -197,43 +199,8 @@ class AutoMatchPhase1RegressionTest extends TestCase
             fallbackWarehouseId: $this->warehouse->id,
             userId: $this->adminUser->id,
             autoAdvanceClear: true
-        );
+        ));
 
-        $billGrn->refresh();
-        $this->assertEquals('bill_pending', $billGrn->bill_status);
-        $this->assertEquals(20.0, (float) $billGrn->billReconciliation->total_new_receive_base_qty);
-
-        // Second match: 20 kg
-        $reconService->reconcileExistingGrn(
-            grn: $billGrn,
-            items: [$billItem->id => ['received_qty' => 216.0]],
-            advanceMatches: [
-                [
-                    'advance_goods_received_id' => $adv2->id,
-                    'advance_goods_received_item_id' => $adv2->items->first()->id,
-                    'product_id' => $this->papaya->id,
-                    'purchase_order_item_id' => $poItem->id,
-                    'goods_received_item_id' => $billItem->id,
-                    'matched_qty' => 20.0,
-                    'matched_unit' => 'kg',
-                    'base_qty' => 20.0,
-                ],
-            ],
-            fallbackWarehouseId: $this->warehouse->id,
-            userId: $this->adminUser->id,
-            autoAdvanceClear: true
-        );
-
-        $billGrn->refresh();
-        // Fully allocated: remaining = 216 - (196 + 20) = 0
-        $this->assertEquals('bill_available', $billGrn->bill_status);
-        $this->assertEquals(0.0, (float) $billGrn->billReconciliation->total_new_receive_base_qty);
-        $this->assertEquals(216.0, (float) $billGrn->billReconciliation->total_matched_base_qty);
-        $this->assertEquals('advance', $billGrn->billReconciliation->source_type);
-
-        // Batch total_kg reduced to 0
-        $batch = StockBatch::where('goods_received_id', $billGrn->id)->first();
-        $this->assertEquals(0.0, (float) $batch->total_kg);
     }
 
     /**
@@ -265,7 +232,7 @@ class AutoMatchPhase1RegressionTest extends TestCase
             'public_uuid' => (string) Str::uuid(),
             'purchase_order_id' => $po->id,
             'grn_number' => 'GRN-NOOL-01',
-            'status' => 'pending',
+            'status' => 'approved',
             'bill_status' => 'bill_pending',
             'warehouse_id' => $this->warehouse->id,
             'received_by' => $this->adminUser->id,
@@ -278,14 +245,14 @@ class AutoMatchPhase1RegressionTest extends TestCase
             'received_unit' => 'kg',
             'variance' => 0,
         ]);
-        $this->createPhysicalBatch($this->noolkol, $this->warehouse, 12.0, '2026-09-08', $grn1);
+        $this->createPhysicalBatch($this->noolkol, $this->warehouse, 12.0, '2026-09-08', $grn1)->update(['warehouse_receive_pending' => true]);
 
         // GRN 2 for 12 kg
         $grn2 = GoodsReceived::create([
             'public_uuid' => (string) Str::uuid(),
             'purchase_order_id' => $po->id,
             'grn_number' => 'GRN-NOOL-02',
-            'status' => 'pending',
+            'status' => 'approved',
             'bill_status' => 'bill_pending',
             'warehouse_id' => $this->warehouse->id,
             'received_by' => $this->adminUser->id,
@@ -298,7 +265,7 @@ class AutoMatchPhase1RegressionTest extends TestCase
             'received_unit' => 'kg',
             'variance' => 0,
         ]);
-        $this->createPhysicalBatch($this->noolkol, $this->warehouse, 12.0, '2026-09-08', $grn2);
+        $this->createPhysicalBatch($this->noolkol, $this->warehouse, 12.0, '2026-09-08', $grn2)->update(['warehouse_receive_pending' => true]);
 
         // Advance: 10 kg
         $adv = $this->createAdvanceGrn($this->warehouse, $this->noolkol, 10.0);

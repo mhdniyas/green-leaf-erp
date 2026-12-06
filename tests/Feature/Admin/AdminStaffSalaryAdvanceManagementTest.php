@@ -202,7 +202,7 @@ class AdminStaffSalaryAdvanceManagementTest extends TestCase
         $this->assertEquals(3200.00, (float) $fresh->amount);
         $this->assertEquals($newHistoricalDate, $fresh->paid_on->toDateString());
         $this->assertEquals('advance', $fresh->payment_type);
-        $this->assertEquals('petty_cash', $fresh->fund_source);
+        $this->assertEquals('petty', $fresh->fund_source);
         $this->assertEquals($this->shopB->id, $fresh->shop_id);
         $this->assertEquals('Admin shifted date, amount and shop', $fresh->notes);
 

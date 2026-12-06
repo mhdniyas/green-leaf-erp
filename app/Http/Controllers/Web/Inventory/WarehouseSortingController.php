@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace App\Http\Controllers\Web\Inventory;
 
-use App\DTOs\Inventory\WastageEntryData;
 use App\DTOs\Purchasing\GoodsReceivedData;
 use App\Enums\Inventory\ProductGrade;
 use App\Enums\Inventory\WastageReason;
@@ -16,6 +15,7 @@ use App\Models\Shop;
 use App\Models\ShopOrder;
 use App\Models\ShopOrderItem;
 use App\Models\StockBatch;
+use App\Services\Inventory\LegacyStockMutationGuard;
 use App\Services\Inventory\WastageService;
 use App\Services\Purchasing\GoodsReceivedService;
 use App\Services\Purchasing\PurchaserBusinessDayService;
@@ -270,35 +270,7 @@ class WarehouseSortingController extends Controller
             return response()->json(['success' => false, 'message' => 'Unauthorized.'], 403);
         }
 
-        $request->validate([
-            'quantity' => ['required', 'numeric', 'min:0.01', 'max:'.$batch->total_kg],
-            'reason' => ['required', 'string', 'in:'.implode(',', array_column(WastageReason::cases(), 'value'))],
-            'notes' => ['nullable', 'string', 'max:1000'],
-        ]);
-
-        try {
-            // Merge internal parameters to match DTO fromRequest structure
-            $request->merge([
-                'product_id' => $batch->product_id,
-                'batch_id' => $batch->id,
-                'grade' => ProductGrade::Damage->value,
-                'cost_per_kg' => (float) $batch->cost_per_kg,
-                'wastage_date' => today()->format('Y-m-d'),
-            ]);
-
-            $dto = WastageEntryData::fromRequest($request);
-            $this->wastageService->record($dto, (int) $request->user()->id);
-
-            return response()->json([
-                'success' => true,
-                'message' => 'Wastage entry successfully recorded.',
-            ]);
-        } catch (\Exception $e) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Failed to record wastage: '.$e->getMessage(),
-            ], 500);
-        }
+        LegacyStockMutationGuard::reject();
     }
 
     /**

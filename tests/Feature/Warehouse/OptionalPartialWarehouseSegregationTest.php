@@ -40,10 +40,12 @@ use Illuminate\Support\Carbon;
 use Illuminate\Validation\ValidationException;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
+use Tests\Feature\Inventory\AssertsRetiredStockWrites;
 use Tests\TestCase;
 
 class OptionalPartialWarehouseSegregationTest extends TestCase
 {
+    use AssertsRetiredStockWrites;
     use RefreshDatabase;
 
     private User $receiver;
@@ -530,6 +532,9 @@ class OptionalPartialWarehouseSegregationTest extends TestCase
         $this->assertSame(60.0, (float) $res['parent']->total_kg);
         $this->assertSame(40.0, (float) $child->total_kg);
 
+        $originalReceipt = StockMovement::where('batch_id', $child->id)->where('type', StockMovementType::In->value)->sole();
+        $originalReceiptAttributes = $originalReceipt->getAttributes();
+
         // Partial reversal: reverse 15 kg back to Mixed
         $revRes1 = $this->segregationAction->reverse($child, 15.0, $this->receiver->id);
         $this->assertSame(75.0, (float) $revRes1['parent']->total_kg);
@@ -546,6 +551,11 @@ class OptionalPartialWarehouseSegregationTest extends TestCase
         $this->assertSame(0.0, $this->stockLedgerService->availableSortedStockForProduct($this->product->id, $this->warehouse->id, ProductGrade::GradeA));
         $this->assertSame(100.0, $this->stockLedgerService->availableStockForProduct($this->product->id, $this->warehouse->id, ProductGrade::Unsorted));
         $this->assertSame(100.0, $this->stockLedgerService->availableStockForProduct($this->product->id, $this->warehouse->id));
+        $this->assertSame($originalReceiptAttributes, $originalReceipt->fresh()->getAttributes());
+        $this->assertSame(40.0, (float) StockMovement::where('batch_id', $child->id)->where('type', StockMovementType::Out->value)->sum('quantity'));
+        $this->assertTrue(StockBatch::withTrashed()->findOrFail($child->id)->trashed());
+        $this->assertSame(BatchStatus::Closed, StockBatch::withTrashed()->findOrFail($child->id)->status);
+
     }
 
     /**
@@ -1100,10 +1110,12 @@ class OptionalPartialWarehouseSegregationTest extends TestCase
 
         $this->segregationAction->execute($parent, ProductGrade::GradeA, 25.0, $this->receiver->id);
 
-        $response = $this->actingAs($this->receiver)
-            ->delete(route('inventory.batches.destroy', $parent));
+        $before = $this->stockWriteEvidence();
+        $this->actingAs($this->receiver)->delete(route('inventory.batches.destroy', $parent))->assertForbidden();
+        $this->assertEquals($before, $this->stockWriteEvidence());
+        $this->assertRetiredStockRequest(fn () => $this->actingAs($this->admin)
+            ->delete(route('inventory.batches.destroy', $parent)));
 
-        $response->assertSessionHas('error');
         $this->assertNull($parent->fresh()->deleted_at, 'Parent batch must not be deleted while child batches exist.');
 
         // 2. Cannot delete advance receipt if stock from it was already dispatched to orders

@@ -5,11 +5,7 @@ declare(strict_types=1);
 namespace App\Http\Controllers\Web\Admin;
 
 use App\Actions\Purchasing\ApproveGoodsReceiptAction;
-use App\DTOs\Inventory\WastageEntryData;
 use App\DTOs\Purchasing\GoodsReceivedData;
-use App\Enums\Inventory\BatchStatus;
-use App\Enums\Inventory\StockMovementType;
-use App\Enums\Inventory\WastageReason;
 use App\Exports\InventoryAdvanceOnlyExport;
 use App\Exports\InventoryBusinessDayExport;
 use App\Http\Controllers\Controller;
@@ -35,7 +31,6 @@ use App\Models\ShopDailyProductPrice;
 use App\Models\ShopInvoice;
 use App\Models\ShopOrderItem;
 use App\Models\StockBatch;
-use App\Models\StockMovement;
 use App\Models\User;
 use App\Models\Warehouse;
 use App\Models\WarehouseCustomer;
@@ -43,8 +38,8 @@ use App\Models\WarehouseSale;
 use App\Repositories\Inventory\StockMovementRepository;
 use App\Services\Cashbook\CashbookShopSyncService;
 use App\Services\Cashbook\ShopSalesReportService;
+use App\Services\Inventory\LegacyStockMutationGuard;
 use App\Services\Inventory\StockLedgerService;
-use App\Services\Inventory\WastageService;
 use App\Services\Pricing\PriceBoardService;
 use App\Services\Purchasing\AdvanceAvailableBalanceCalculator;
 use App\Services\Purchasing\AdvanceReceiveReconciliationService;
@@ -2321,6 +2316,8 @@ class AdminCashbookReportsController extends Controller
             }
         });
 
+        app(DailyInventoryComparisonService::class)->clearRequestCache();
+
         // Recompute rows to get current pending count
         $updatedRows = $this->buildInventoryComparisonRows($date, $warehouseId, $authorizedWarehouseIds);
         $stillPendingRows = collect($updatedRows)->filter(function (array $r): bool {
@@ -3529,173 +3526,7 @@ class AdminCashbookReportsController extends Controller
     {
         $this->ensureAuthorized($request);
 
-        $validated = $request->validate([
-            'items' => ['required', 'array', 'min:1'],
-            'items.*.product_id' => ['required', 'integer', 'exists:products,id'],
-            'items.*.quantity' => ['required', 'numeric', 'min:0.01'],
-            'items.*.reason' => ['nullable', 'string'],
-            'items.*.grade' => ['nullable', 'string'],
-            'common_reason' => ['nullable', 'string'],
-            'wastage_date' => ['required', 'date', 'before_or_equal:today'],
-            'notes' => ['nullable', 'string', 'max:1000'],
-            'warehouse_id' => ['nullable', 'integer', 'exists:warehouses,id'],
-            'tab' => ['nullable', 'string'],
-        ]);
-
-        $requestedWarehouseId = $validated['warehouse_id'] ?? ($request->filled('warehouse_id') ? $request->integer('warehouse_id') : null);
-        $authorizedWarehouseIds = app(WarehouseReceiptReadScope::class)->warehouseIds(
-            $request->user(),
-            $requestedWarehouseId
-        );
-
-        if ($requestedWarehouseId !== null && $authorizedWarehouseIds !== null && ! in_array($requestedWarehouseId, $authorizedWarehouseIds, true)) {
-            abort(403, 'Unauthorized warehouse access.');
-        }
-
-        $targetWarehouseId = $requestedWarehouseId ?? ($authorizedWarehouseIds[0] ?? Warehouse::query()->active()->first()?->id ?? 1);
-        $defaultReasonStr = $validated['common_reason'] ?? 'transit_damage';
-        $defaultReason = WastageReason::tryFrom($defaultReasonStr) ?? WastageReason::TransitDamage;
-        $wastageDate = $validated['wastage_date'];
-        $notes = $validated['notes'] ?? null;
-        $userId = (int) $request->user()->id;
-
-        /** @var WastageService $wastageService */
-        $wastageService = app(WastageService::class);
-        $stockRepo = app(StockMovementRepository::class);
-
-        $productIds = collect($validated['items'])->pluck('product_id')->unique()->map(fn ($id) => (int) $id)->values()->all();
-        $recordedCount = 0;
-
-        try {
-            DB::transaction(function () use ($validated, $productIds, $targetWarehouseId, $defaultReason, $wastageDate, $notes, $userId, $wastageService, $stockRepo, &$recordedCount) {
-                // 1. Concurrency lock on StockBatch rows for selected products & warehouse
-                StockBatch::query()
-                    ->whereIn('product_id', $productIds)
-                    ->where('warehouse_id', $targetWarehouseId)
-                    ->lockForUpdate()
-                    ->get(['id']);
-
-                $products = Product::query()->whereIn('id', $productIds)->get()->keyBy('id');
-
-                // 2. Canonical stock levels from StockMovementRepository for target warehouse & date
-                $currentStockCollection = $stockRepo->currentStockByProductAndGrade($wastageDate, $targetWarehouseId);
-                $stockByProduct = $currentStockCollection->groupBy('product_id')->map(fn (Collection $rows): float => (float) $rows->sum('current_stock'));
-
-                // 3. First Pass: Aggregate requested qty by product and prevalidate all items against current sellable stock
-                $requestedByProduct = [];
-                foreach ($validated['items'] as $item) {
-                    $pId = (int) $item['product_id'];
-                    $qty = (float) $item['quantity'];
-
-                    if ($qty <= 0.0) {
-                        $prod = $products->get($pId);
-                        $pName = $prod?->name ?? "Product #{$pId}";
-                        throw ValidationException::withMessages([
-                            'items' => "{$pName}: requested damage quantity must be greater than zero.",
-                        ]);
-                    }
-
-                    $requestedByProduct[$pId] = ($requestedByProduct[$pId] ?? 0.0) + $qty;
-                }
-
-                foreach ($requestedByProduct as $pId => $totalRequested) {
-                    $prod = $products->get($pId);
-                    $pName = $prod?->name ?? "Product #{$pId}";
-                    $unit = $prod?->unit ?? 'KG';
-                    $currentBalance = (float) ($stockByProduct[$pId] ?? 0.0);
-                    $currentSellable = max(0.0, $currentBalance);
-
-                    if ($totalRequested > $currentSellable + 0.0001) {
-                        if ($currentSellable <= 0.0) {
-                            $errorMsg = "{$pName}: requested ".number_format($totalRequested, 2)." {$unit}, but currently has no sellable stock available (0.00 {$unit}).";
-                        } else {
-                            $errorMsg = "{$pName}: requested ".number_format($totalRequested, 2)." {$unit}, but only ".number_format($currentSellable, 2)." {$unit} is currently available.";
-                        }
-
-                        throw ValidationException::withMessages([
-                            'items' => $errorMsg,
-                        ]);
-                    }
-                }
-
-                // 4. Second Pass: Atomic execution for all items
-                foreach ($validated['items'] as $item) {
-                    $pId = (int) $item['product_id'];
-                    $qty = (float) $item['quantity'];
-                    $prod = $products->get($pId);
-                    $unit = $prod?->unit ?? 'kg';
-
-                    $itemReason = ! empty($item['reason'])
-                        ? (WastageReason::tryFrom((string) $item['reason']) ?? $defaultReason)
-                        : $defaultReason;
-
-                    $grade = ! empty($item['grade']) ? (string) $item['grade'] : 'U';
-
-                    // Look up latest batch in target warehouse
-                    $batch = StockBatch::query()
-                        ->where('product_id', $pId)
-                        ->where('warehouse_id', $targetWarehouseId)
-                        ->latest('id')
-                        ->first();
-
-                    $costPerKg = $batch?->cost_per_kg ? (float) $batch->cost_per_kg : 0.0;
-                    if ($costPerKg <= 0.0) {
-                        $costPerKg = (float) ($prod?->cost_price ?? 0.0);
-                    }
-
-                    $data = new WastageEntryData(
-                        productId: $pId,
-                        batchId: $batch?->id,
-                        grade: $grade,
-                        quantity: $qty,
-                        costPerKg: $costPerKg,
-                        reason: $itemReason,
-                        wastageDate: $wastageDate,
-                        notes: $notes,
-                    );
-
-                    $wastageService->record($data, $userId);
-
-                    if ($batch && $batch->status === BatchStatus::Sorted) {
-                        StockMovement::create([
-                            'batch_id' => $batch->id,
-                            'warehouse_id' => $targetWarehouseId,
-                            'product_id' => $pId,
-                            'grade' => $grade,
-                            'type' => StockMovementType::Wastage->value,
-                            'quantity' => $qty,
-                            'unit' => $unit,
-                            'cost_per_unit' => $costPerKg,
-                            'created_by' => $userId,
-                            'created_at' => Carbon::parse($wastageDate)->setTime(12, 0, 0),
-                        ]);
-                    }
-
-                    $recordedCount++;
-                }
-            });
-        } catch (ValidationException $e) {
-            $returnTab = $request->input('tab', 'damage');
-            $params = array_filter([
-                'tab' => $returnTab,
-                'date' => $request->input('date', $wastageDate),
-                'warehouse_id' => $requestedWarehouseId,
-            ], fn ($v) => $v !== null && $v !== '');
-
-            return redirect()->route('admin.cashbook.inventory', $params)
-                ->withErrors($e->errors())
-                ->withInput();
-        }
-
-        $returnTab = $request->input('tab', 'damage');
-        $params = array_filter([
-            'tab' => $returnTab,
-            'date' => $request->input('date', $wastageDate),
-            'warehouse_id' => $requestedWarehouseId,
-        ], fn ($v) => $v !== null && $v !== '');
-
-        return redirect()->route('admin.cashbook.inventory', $params)
-            ->with('success', "{$recordedCount} product(s) moved to damage successfully.");
+        LegacyStockMutationGuard::reject();
     }
 
     /**

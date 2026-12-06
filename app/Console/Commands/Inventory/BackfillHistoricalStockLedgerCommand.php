@@ -11,6 +11,7 @@ use App\Models\StockBatch;
 use App\Models\StockMovement;
 use App\Models\WarehouseCreditNoteItem;
 use App\Models\WastageEntry;
+use App\Services\Inventory\LegacyStockMutationGuard;
 use App\Services\Inventory\StockLedgerService;
 use Illuminate\Console\Command;
 use Illuminate\Support\Carbon;
@@ -39,6 +40,12 @@ class BackfillHistoricalStockLedgerCommand extends Command
      */
     public function handle(): int
     {
+        if (! (bool) $this->option('dry-run')) {
+            $this->error(LegacyStockMutationGuard::MESSAGE);
+
+            return self::FAILURE;
+        }
+
         $dryRun = (bool) $this->option('dry-run');
         $chunkSize = max(1, (int) $this->option('chunk'));
 

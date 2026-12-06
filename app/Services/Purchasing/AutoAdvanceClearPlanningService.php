@@ -389,6 +389,7 @@ class AutoAdvanceClearPlanningService
                     'order_date' => $order->order_date,
                     'order_id' => $order->id,
                     'has_pending_batches' => $pGrn->stockBatches->contains(fn ($b) => (bool) $b->warehouse_receive_pending),
+                    'has_confirmed_batches' => $pGrn->stockBatches->contains(fn ($b) => ! $b->warehouse_receive_pending),
                     'lines' => $targetLines,
                 ];
             }
@@ -443,7 +444,7 @@ class AutoAdvanceClearPlanningService
             $billLines = $target['lines'];
 
             // Blocker 4: Check empty bill
-            if ($billLines === []) {
+            if ($billLines === [] || ($target['has_confirmed_batches'] ?? false)) {
                 $skippedBills[] = [
                     'execution_mode' => $target['execution_mode'],
                     'purchase_order_id' => $target['purchase_order_id'],
@@ -452,7 +453,7 @@ class AutoAdvanceClearPlanningService
                     'supplier_id' => $target['supplier_id'],
                     'supplier_name' => $target['supplier_name'],
                     'bill_date' => $target['bill_date'],
-                    'reason' => 'no_reconcilable_items',
+                    'reason' => ($target['has_confirmed_batches'] ?? false) ? 'confirmed_stock_requires_inventory_workflow' : 'no_reconcilable_items',
                     'shortages' => [],
                     'lines' => [],
                 ];

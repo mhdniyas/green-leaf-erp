@@ -7,6 +7,7 @@ namespace Tests\Feature;
 use App\Models\Cashbook\CompanyAccount;
 use App\Models\Cashbook\LedgerEntryType;
 use App\Models\Cashbook\ShopCashbookRelation;
+use App\Models\Cashbook\ShopDailyLedgerSnapshot;
 use App\Models\Cashbook\ShopLedgerEntrySetting;
 use App\Models\Cashbook\ShopLedgerProfile;
 use App\Models\Cashbook\ShopLedgerTransaction;
@@ -16,6 +17,7 @@ use App\Models\ShopInvoicePaymentRequest;
 use App\Models\ShopOwnerAssignment;
 use App\Models\User;
 use App\Services\Cashbook\CashbookShopSyncService;
+use App\Services\Cashbook\ShopAccountingOpeningService;
 use App\Services\Cashbook\ShopSettlementService;
 use Database\Seeders\Cashbook\LedgerEntryTypeSeeder;
 use Database\Seeders\Cashbook\ShopConfigPresetSeeder;
@@ -75,6 +77,44 @@ class ShopPaymentsSettlementConfigurationTest extends TestCase
         $this->profile = ShopLedgerProfile::where('shop_id', $this->shop->id)->firstOrFail();
         $this->settlementService = app(ShopSettlementService::class);
         $this->settlementService->ensureDefaults($this->profile);
+    }
+
+    public function test_payments_without_accounting_opening_use_only_prior_shop_snapshot(): void
+    {
+        $result = $this->settlementService->calculateShopPayments($this->shop->id, '2026-09-01', '2026-09-30');
+        $this->assertSame(0.0, $result['shop_balance']);
+
+        foreach (['2026-08-30' => 1250, '2026-09-01' => 9000] as $date => $amount) {
+            ShopDailyLedgerSnapshot::create([
+                'shop_id' => $this->shop->id, 'business_date' => $date, 'closing_shop_position' => $amount,
+            ]);
+        }
+        $otherShop = Shop::factory()->create();
+        ShopDailyLedgerSnapshot::create([
+            'shop_id' => $otherShop->id, 'business_date' => '2026-08-31', 'closing_shop_position' => 7777,
+        ]);
+
+        $result = $this->settlementService->calculateShopPayments($this->shop->id, '2026-09-01', '2026-09-30');
+        $this->assertSame(1250.0, $result['shop_balance']);
+    }
+
+    public function test_payments_preserve_configured_opening_cutoff_and_prior_snapshot_rules(): void
+    {
+        app(ShopAccountingOpeningService::class)->setOpening($this->shop, '2026-09-01', [
+            'opening_shop_company_balance' => 400,
+            'opening_balance_direction' => 'shop_owes_company',
+        ], $this->admin->id);
+        ShopDailyLedgerSnapshot::create([
+            'shop_id' => $this->shop->id, 'business_date' => '2026-08-31', 'closing_shop_position' => 9000,
+        ]);
+
+        $result = $this->settlementService->calculateShopPayments($this->shop->id, '2026-09-02', '2026-09-30');
+        $this->assertSame(400.0, $result['shop_balance']);
+        ShopDailyLedgerSnapshot::create([
+            'shop_id' => $this->shop->id, 'business_date' => '2026-09-01', 'closing_shop_position' => 650,
+        ]);
+        $result = $this->settlementService->calculateShopPayments($this->shop->id, '2026-09-02', '2026-09-30');
+        $this->assertSame(650.0, $result['shop_balance']);
     }
 
     public function test_ensure_defaults_initializes_default_payment_payable_and_paid(): void
@@ -614,12 +654,17 @@ class ShopPaymentsSettlementConfigurationTest extends TestCase
         );
 
         $response->assertOk();
-        $response->assertSee('SHOP PAYMENTS');
-        $response->assertSee('PAYABLE');
-        $response->assertSee('SALES COLLECTIONS');
-        $response->assertSee('Direct to Company');
-        $response->assertSee('MANUAL PAYMENTS');
-        $response->assertSee('Save Payments Configuration');
+        $response->assertViewIs('admin.cashbook.settings.payments.index');
+        $response->assertViewHas('currentShop', fn (ShopLedgerProfile $profile): bool => $profile->shop_id === $this->shop->id);
+        $response->assertSee('PAYMENTS SETTINGS');
+        foreach (['overview', 'company-collections', 'shop-to-company', 'company-to-shop', 'petty', 'settlement', 'allocation', 'reports', 'advanced'] as $tab) {
+            $response->assertSee('data-tab="'.$tab.'"', false);
+        }
+        $response->assertSee('COMPANY COLLECTIONS');
+        $response->assertSee('SHOP → COMPANY PAYMENTS');
+        $response->assertSee('SETTLEMENT SETTINGS');
+        $response->assertSee('Save Mappings');
+        $response->assertSee('Save Formula Items');
         $response->assertSee('General');
         $response->assertSee('Categories');
         $response->assertSee('Settlements');

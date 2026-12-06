@@ -141,9 +141,26 @@ class DatabaseRestoreService
         ?string $originalFilename = null,
         ?string $connectionName = null
     ): array {
-        @ini_set('max_execution_time', '600');
+        $originalTimeout = ini_get('max_execution_time');
         @set_time_limit(600);
 
+        try {
+            return $this->performRestore($sourcePath, $confirmationPhrase, $operator, $originalFilename, $connectionName);
+        } finally {
+            if ($originalTimeout !== false) {
+                @set_time_limit((int) $originalTimeout);
+            }
+        }
+    }
+
+    /** @return array{status: string, source_filename: string, safety_backup_filename: string, target_database: string, tables_restored: int, duration_seconds: float} */
+    private function performRestore(
+        string $sourcePath,
+        string $confirmationPhrase,
+        ?User $operator,
+        ?string $originalFilename,
+        ?string $connectionName,
+    ): array {
         $expectedPhrase = (string) config('backup.restore.confirmation_phrase', 'RESTORE DATABASE');
         if (trim($confirmationPhrase) !== $expectedPhrase) {
             throw new DatabaseRestoreException("Invalid confirmation phrase. You must type '{$expectedPhrase}' exactly to proceed.");

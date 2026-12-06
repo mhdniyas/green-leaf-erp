@@ -13,6 +13,7 @@ use App\Models\Product;
 use App\Models\PurchaseBusinessDay;
 use App\Models\PurchaseBusinessDayCarryForward;
 use App\Models\PurchaseInvoice;
+use App\Models\StockMovement;
 use App\Models\Supplier;
 use App\Models\User;
 use App\Models\Warehouse;
@@ -404,7 +405,7 @@ class BusinessDayAutoReconciliationTest extends TestCase
     {
         $service = app(PurchaserBusinessDayService::class);
         $day01 = $service->open($this->warehouse1->id, '2026-09-01', $this->user->id);
-        $this->createAdvance($day01, $this->productTomato, 100.0, 'kg');
+        $advance = $this->createAdvance($day01, $this->productTomato, 100.0, 'kg');
         $service->close($day01, $this->user->id, 'Closing day 1', 'carry_forward');
 
         $carry = PurchaseBusinessDayCarryForward::where('origin_business_day_id', $day01->id)->firstOrFail();
@@ -428,10 +429,36 @@ class BusinessDayAutoReconciliationTest extends TestCase
         $this->assertEquals('resolved', $carry->status);
 
         $invoice = PurchaseInvoice::where('goods_received_id', $bill->id)->firstOrFail();
+        $originalStock = StockMovement::query()->orderBy('id')->get()->toArray();
         app(CancelPurchaseInvoiceAction::class)->execute($invoice, $this->user, 'Mistake', 'Customer cancelled');
 
         $carry->refresh();
         $this->assertEquals('open', $carry->status);
+        $this->assertSame('bill_pending', $advance->fresh()->bill_status);
+        $this->assertSame(0, AdvanceReceiveMatch::query()->where('bill_goods_received_id', $bill->id)->count());
+        $retry = app(DailyInventoryComparisonService::class)->reconcileBusinessDay($day01->id, $this->user->id);
+        $this->assertEquals(0.0, $retry['total_matched_qty']);
+        $this->assertSame('open', $carry->fresh()->status);
+        $this->assertSame($originalStock, StockMovement::query()->orderBy('id')->get()->toArray());
+    }
+
+    public function test_bill_reconciliation_excludes_cancelled_only_invoices_but_keeps_pending_receipts_and_active_replacements(): void
+    {
+        $pending = GoodsReceived::factory()->create(['receipt_type' => 'normal_purchase', 'status' => 'approved']);
+        $cancelled = GoodsReceived::factory()->create(['receipt_type' => 'normal_purchase', 'status' => 'approved']);
+        $active = GoodsReceived::factory()->create(['receipt_type' => 'normal_purchase', 'status' => 'approved']);
+        $replacement = GoodsReceived::factory()->create(['receipt_type' => 'normal_purchase', 'status' => 'approved']);
+
+        foreach ([$cancelled, $replacement] as $receipt) {
+            PurchaseInvoice::factory()->create(['goods_received_id' => $receipt->id, 'status' => 'cancelled']);
+        }
+        foreach ([$active, $replacement] as $receipt) {
+            PurchaseInvoice::factory()->create(['goods_received_id' => $receipt->id, 'status' => 'approved']);
+        }
+
+        $this->assertSame([$pending->id, $active->id, $replacement->id], GoodsReceived::query()
+            ->whereIn('id', [$pending->id, $cancelled->id, $active->id, $replacement->id])
+            ->billReconciliationEligible()->orderBy('id')->pluck('id')->all());
     }
 
     /**

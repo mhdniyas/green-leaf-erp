@@ -336,7 +336,7 @@ class CashbookTransactionDetailOneNextActionTest extends TestCase
             ->assertForbidden();
     }
 
-    public function test_money_flow_and_shop_day_views_link_to_canonical_transaction_detail(): void
+    public function test_money_flow_and_day_banking_history_link_to_canonical_transaction_detail(): void
     {
         $businessDate = '2026-08-29';
 
@@ -350,7 +350,7 @@ class CashbookTransactionDetailOneNextActionTest extends TestCase
         ]);
         $this->dailyLedgerService->approveEntry($paytm['transaction'], $this->admin->id);
 
-        $targetDetailUrl = route('admin.cashbook.transaction.show', $paytm['transaction']->id);
+        $targetDetailUrl = route('admin.cashbook.transaction.show', $paytm['transaction']);
 
         // Check Money Flow landing page
         $this->actingAs($this->admin)
@@ -358,10 +358,23 @@ class CashbookTransactionDetailOneNextActionTest extends TestCase
             ->assertOk()
             ->assertSee($targetDetailUrl, false);
 
-        // Check Shop Day page
-        $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $this->sanaProfile->slug, 'date' => $businessDate]))
+        $historyUrl = route('admin.cashbook.shop.history.banking', $this->sanaProfile->slug);
+        $dayResponse = $this->actingAs($this->admin)
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->sanaProfile->slug, 'date' => $businessDate]))
             ->assertOk()
-            ->assertSee($targetDetailUrl, false);
+            ->assertSee($historyUrl);
+        $collection = collect($dayResponse->viewData('dailySettlement')['collections'])->sole();
+        $this->assertSame($paytm['transaction']->id, $collection['id']);
+        $this->assertSame(48962.0, $collection['amount']);
+
+        $historyResponse = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.history.banking', [
+            'shop' => $this->sanaProfile->slug,
+            'month' => '2026-08',
+            'bank_account_id' => $this->kotakBank->id,
+        ]))->assertOk()
+            ->assertSee($targetDetailUrl, false)
+            ->assertSee('₹48,962.00');
+        $this->assertSame([$paytm['transaction']->id], $historyResponse->viewData('bankingTransactions')->pluck('id')->all());
+        $this->assertSame('approved', $paytm['transaction']->fresh()->status);
     }
 }

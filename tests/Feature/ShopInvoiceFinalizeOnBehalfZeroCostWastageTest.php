@@ -6,7 +6,6 @@ namespace Tests\Feature;
 
 use App\Models\Account;
 use App\Models\DailyPriceApproval;
-use App\Models\JournalEntry;
 use App\Models\Product;
 use App\Models\Shop;
 use App\Models\ShopInvoice;
@@ -15,14 +14,15 @@ use App\Models\ShopOrderItem;
 use App\Models\ShopPriceGroup;
 use App\Models\StockBatch;
 use App\Models\User;
-use App\Models\WastageEntry;
 use App\Services\ShopInvoices\ShopInvoiceService;
 use Database\Seeders\RolePermissionSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\Feature\Inventory\AssertsRetiredStockWrites;
 use Tests\TestCase;
 
 class ShopInvoiceFinalizeOnBehalfZeroCostWastageTest extends TestCase
 {
+    use AssertsRetiredStockWrites;
     use RefreshDatabase;
 
     private User $admin;
@@ -59,7 +59,7 @@ class ShopInvoiceFinalizeOnBehalfZeroCostWastageTest extends TestCase
         ]);
     }
 
-    public function test_finalize_on_behalf_with_shortage_wastage_and_zero_cost_does_not_throw_500(): void
+    public function test_zero_cost_legacy_wastage_is_rejected_without_mutating_delivery_history_or_stock(): void
     {
         $businessDate = today()->toDateString();
 
@@ -108,8 +108,6 @@ class ShopInvoiceFinalizeOnBehalfZeroCostWastageTest extends TestCase
         app(ShopInvoiceService::class)->synchronizeOrderInvoice($order->fresh(['items.product']), (int) $this->admin->id);
         $invoice = ShopInvoice::query()->where('shop_order_id', $order->id)->firstOrFail();
 
-        $initialJournalEntryCount = JournalEntry::query()->where('source_type', WastageEntry::class)->count();
-
         $payload = [
             'approved_delivered_qty' => [
                 (string) $orderItem->id => 2.0,
@@ -126,32 +124,22 @@ class ShopInvoiceFinalizeOnBehalfZeroCostWastageTest extends TestCase
             'review_note' => 'Admin finalized delivery with zero-cost shortage wastage.',
         ];
 
-        $response = $this->actingAs($this->admin)
-            ->post(route('purchasing.shop-invoices.finalize-on-behalf', $invoice), $payload);
+        $originalOrder = $order->fresh()->getAttributes();
+        $originalItem = $orderItem->fresh()->getAttributes();
+        $originalInvoice = $invoice->fresh()->getAttributes();
+        $originalInvoiceLines = $invoice->items()->get()->map->getAttributes()->all();
 
-        $response->assertRedirect(route('purchasing.shop-invoices.show', $invoice->invoice_number));
-        $response->assertSessionHas('success');
+        $this->assertRetiredStockRequest(fn () => $this->actingAs($this->admin)
+            ->post(route('purchasing.shop-invoices.finalize-on-behalf', $invoice), $payload));
 
-        // 1. Order and invoice are successfully finalized
-        $order->refresh();
-        $this->assertSame('approved', $order->delivery_review_status);
-        $this->assertSame('partially_delivered', $order->delivery_status);
-
-        // 2. WastageEntry was created for the physical quantity
-        $wastage = WastageEntry::query()->where('product_id', $this->product->id)->latest('id')->first();
-        $this->assertNotNull($wastage);
-        $this->assertEquals(2.0, (float) $wastage->quantity);
-        $this->assertEquals(0.0, (float) $wastage->cost_per_kg);
-
-        // 3. No zero-amount JournalEntry was created
-        $this->assertSame(
-            $initialJournalEntryCount,
-            JournalEntry::query()->where('source_type', WastageEntry::class)->count(),
-            'Zero-amount wastage must not create financial journal entries.'
-        );
+        $this->assertSame($originalOrder, $order->fresh()->getAttributes());
+        $this->assertSame($originalItem, $orderItem->fresh()->getAttributes());
+        $this->assertSame($originalInvoice, $invoice->fresh()->getAttributes());
+        $this->assertSame($originalInvoiceLines, $invoice->items()->get()->map->getAttributes()->all());
+        $this->assertDatabaseMissing('wastage_entries', ['product_id' => $this->product->id]);
     }
 
-    public function test_finalize_on_behalf_with_positive_cost_creates_journal_entry(): void
+    public function test_positive_cost_legacy_wastage_is_rejected_without_mutating_delivery_history_or_stock(): void
     {
         $businessDate = today()->toDateString();
 
@@ -222,24 +210,18 @@ class ShopInvoiceFinalizeOnBehalfZeroCostWastageTest extends TestCase
             'review_note' => 'Admin finalized delivery with positive cost wastage.',
         ];
 
-        $response = $this->actingAs($this->admin)
-            ->post(route('purchasing.shop-invoices.finalize-on-behalf', $invoice), $payload);
+        $originalOrder = $order->fresh()->getAttributes();
+        $originalItem = $orderItem->fresh()->getAttributes();
+        $originalInvoice = $invoice->fresh()->getAttributes();
+        $originalInvoiceLines = $invoice->items()->get()->map->getAttributes()->all();
 
-        $response->assertRedirect(route('purchasing.shop-invoices.show', $invoice->invoice_number));
+        $this->assertRetiredStockRequest(fn () => $this->actingAs($this->admin)
+            ->post(route('purchasing.shop-invoices.finalize-on-behalf', $invoice), $payload));
 
-        // WastageEntry created with cost
-        $wastage = WastageEntry::query()->where('product_id', $this->product->id)->latest('id')->first();
-        $this->assertNotNull($wastage);
-        $this->assertEquals(2.0, (float) $wastage->quantity);
-        $this->assertEquals(25.0, (float) $wastage->cost_per_kg);
-
-        // Journal entry created for 2.0 * 25.0 = 50.0
-        $journalEntry = JournalEntry::query()
-            ->where('source_type', WastageEntry::class)
-            ->where('source_id', $wastage->id)
-            ->first();
-
-        $this->assertNotNull($journalEntry, 'Positive-cost wastage must create a financial journal entry.');
-        $this->assertEquals(50.0, (float) $journalEntry->total_debit);
+        $this->assertSame($originalOrder, $order->fresh()->getAttributes());
+        $this->assertSame($originalItem, $orderItem->fresh()->getAttributes());
+        $this->assertSame($originalInvoice, $invoice->fresh()->getAttributes());
+        $this->assertSame($originalInvoiceLines, $invoice->items()->get()->map->getAttributes()->all());
+        $this->assertDatabaseMissing('wastage_entries', ['product_id' => $this->product->id]);
     }
 }

@@ -9,10 +9,12 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\Inventory\StoreStockBatchRequest;
 use App\Http\Resources\Inventory\StockBatchResource;
 use App\Models\StockBatch;
+use App\Services\Inventory\LegacyStockMutationGuard;
 use App\Services\Inventory\StockBatchService;
 use App\Support\ApiResponse;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Gate;
 
 class StockBatchController extends Controller
 {
@@ -45,11 +47,9 @@ class StockBatchController extends Controller
         return ApiResponse::success(new StockBatchResource($stockBatch->load(['product', 'stockMovements', 'wastageEntries'])));
     }
 
-    public function destroy(StockBatch $stockBatch): JsonResponse
+    public function destroy(string $batch): JsonResponse
     {
-        $this->authorize('delete', $stockBatch);
-        $this->service->delete($stockBatch);
-
-        return ApiResponse::success(null, 'Batch deleted successfully');
+        Gate::authorize('inventory.stock.adjust');
+        LegacyStockMutationGuard::reject();
     }
 }

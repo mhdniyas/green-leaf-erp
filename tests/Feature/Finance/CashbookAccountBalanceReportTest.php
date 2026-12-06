@@ -17,6 +17,7 @@ use App\Models\VendorSettlement;
 use App\Services\Cashbook\AccountBalanceReportService;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Spatie\Permission\Models\Role;
 use Tests\TestCase;
 
 class CashbookAccountBalanceReportTest extends TestCase
@@ -41,6 +42,10 @@ class CashbookAccountBalanceReportTest extends TestCase
             'name' => 'Admin User',
             'email' => 'admin@test.com',
         ]);
+
+        Role::findOrCreate('admin', 'web');
+        $this->admin->assignRole('admin');
+        config(['admin.user_access.main_admin_email' => $this->admin->email]);
 
         $this->bankAccount = CompanyAccount::create([
             'name' => 'HDFC Primary Bank',

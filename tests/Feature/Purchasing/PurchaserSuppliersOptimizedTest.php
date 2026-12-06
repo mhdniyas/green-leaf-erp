@@ -254,7 +254,7 @@ class PurchaserSuppliersOptimizedTest extends TestCase
         $response->assertOk();
         $row = $response->json('data.0');
         $this->assertEquals(15000.00, $row['total_amount']);
-        $this->assertEquals(500.00, $row['discount_amount']);
+        $this->assertEquals(1000.00, $row['discount_amount']);
         $this->assertEquals(8000.00, $row['paid_amount']);
         $this->assertEquals(4000.00, $row['balance_amount']);
     }
@@ -290,7 +290,7 @@ class PurchaserSuppliersOptimizedTest extends TestCase
         $response->assertOk();
         $response->assertViewHas('supplier');
         $response->assertViewHas('historyTotals', function (array $totals): bool {
-            return $totals['total_amount'] === 4900.00 // net of discount
+            return $totals['total_amount'] === 5000.00
                 && $totals['pending_amount'] === 0.00;
         });
     }

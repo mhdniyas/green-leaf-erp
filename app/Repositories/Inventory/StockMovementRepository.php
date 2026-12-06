@@ -18,6 +18,7 @@ use App\Repositories\BaseRepository;
 use App\Services\Inventory\StockAllocationHistory;
 use App\Services\Purchasing\PurchaserReadCacheService;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -105,7 +106,7 @@ class StockMovementRepository extends BaseRepository
             ->orderByDesc('business_date')
             ->orderByDesc('id')
             ->toBase()
-            ->get(['id', 'product_id', 'warehouse_id', 'grade', 'counted_qty', 'business_date', 'created_at']);
+            ->get(['id', 'product_id', 'warehouse_id', 'grade', 'counted_qty', 'business_date', 'created_at', 'movement_cutoff_id']);
 
         $latestAdjustments = collect();
         foreach ($adjustments->groupBy('product_id') as $pAdjustments) {
@@ -139,6 +140,7 @@ class StockMovementRepository extends BaseRepository
                 'grade' => $adjGrade,
                 'counted_qty' => (float) $adj->counted_qty,
                 'created_at' => (string) $adj->created_at,
+                'movement_cutoff_id' => $adj->movement_cutoff_id !== null ? (int) $adj->movement_cutoff_id : null,
             ];
         }
 
@@ -150,6 +152,12 @@ class StockMovementRepository extends BaseRepository
 
         foreach ($allTargetProductIds as $pid) {
             $pAdjs = $adjustmentsByProduct[$pid] ?? [];
+            if (collect($pAdjs)->contains(fn (object $adjustment): bool => $adjustment->movement_cutoff_id !== null)) {
+                $uncoveredProductIds[] = $pid;
+
+                continue;
+            }
+
             $fullCoverageCutoff = null;
 
             foreach ($pAdjs as $adj) {
@@ -247,7 +255,7 @@ class StockMovementRepository extends BaseRepository
                                     $sub->where('stock_movements.product_id', '!=', $adj->product_id)
                                         ->when($adj->warehouse_id !== null, fn ($w) => $w->orWhere('stock_movements.warehouse_id', '!=', $adj->warehouse_id))
                                         ->when($adj->grade !== null, fn ($g) => $g->orWhere('stock_movements.grade', '!=', $adj->grade))
-                                        ->orWhere('stock_movements.created_at', '>', $adj->created_at);
+                                        ->orWhere(fn (Builder $after) => $this->whereAfterAdjustment($after, $adj));
                                 });
                             }
                         }
@@ -259,12 +267,13 @@ class StockMovementRepository extends BaseRepository
         }
 
         // 2b. Uncovered products (no grade=null adjustment covering all warehouses)
-        if ($uncoveredProductIds !== []) {
+        // Bound grade and warehouse cutoff predicates per query for SQLite expression depth.
+        foreach (array_chunk($uncoveredProductIds, 25) as $productChunk) {
             $q = DB::table('stock_movements')
-                ->whereIn('stock_movements.product_id', $uncoveredProductIds);
+                ->whereIn('stock_movements.product_id', $productChunk);
 
             $uncoveredAdjs = [];
-            foreach ($uncoveredProductIds as $pid) {
+            foreach ($productChunk as $pid) {
                 foreach ($adjustmentsByProduct[$pid] ?? [] as $adj) {
                     $uncoveredAdjs[] = $adj;
                 }
@@ -277,7 +286,7 @@ class StockMovementRepository extends BaseRepository
                             $sub->where('stock_movements.product_id', '!=', $adj->product_id)
                                 ->when($adj->warehouse_id !== null, fn ($w) => $w->orWhere('stock_movements.warehouse_id', '!=', $adj->warehouse_id))
                                 ->when($adj->grade !== null, fn ($g) => $g->orWhere('stock_movements.grade', '!=', $adj->grade))
-                                ->orWhere('stock_movements.created_at', '>', $adj->created_at);
+                                ->orWhere(fn (Builder $after) => $this->whereAfterAdjustment($after, $adj));
                         });
                     }
                 });
@@ -307,6 +316,7 @@ class StockMovementRepository extends BaseRepository
                         });
                 })
                 ->get([
+                    'stock_movements.id',
                     'stock_movements.product_id',
                     'stock_movements.warehouse_id',
                     'stock_movements.grade',
@@ -331,7 +341,10 @@ class StockMovementRepository extends BaseRepository
                     if ($adj->grade !== null && (string) $nm->grade !== $adj->grade) {
                         continue;
                     }
-                    if ((string) $nm->created_at <= $adj->created_at) {
+                    $beforeCutoff = (string) $nm->created_at < $adj->created_at
+                        || ((string) $nm->created_at === $adj->created_at
+                            && ($adj->movement_cutoff_id === null || (int) $nm->id <= $adj->movement_cutoff_id));
+                    if ($beforeCutoff) {
                         $passesAllCutoffs = false;
                         break;
                     }
@@ -547,6 +560,16 @@ class StockMovementRepository extends BaseRepository
         return $grouped->sortBy(
             fn ($item): string => Product::sortableSku((string) ($item->product_sku ?? ''))
         );
+    }
+
+    private function whereAfterAdjustment(Builder $query, object $adjustment): void
+    {
+        $query->where('stock_movements.created_at', '>', $adjustment->created_at);
+        if ($adjustment->movement_cutoff_id !== null) {
+            $query->orWhere(fn (Builder $sameSecond) => $sameSecond
+                ->where('stock_movements.created_at', $adjustment->created_at)
+                ->where('stock_movements.id', '>', $adjustment->movement_cutoff_id));
+        }
     }
 
     /**

@@ -1014,6 +1014,7 @@ class ShopSettingsRedesignSafetyTest extends TestCase
         $cashSalesSetting = ShopLedgerEntrySetting::create([
             'shop_id' => $this->casio->id,
             'entry_type_id' => $this->cashSalesType->id,
+            'company_account_id' => CompanyAccount::query()->create(['name' => 'Simulation Cash', 'account_type' => 'cash', 'enabled' => true])->id,
             'version' => 1,
             'effective_from' => '2026-01-01',
             'enabled' => true,
@@ -1078,6 +1079,17 @@ class ShopSettingsRedesignSafetyTest extends TestCase
         $this->assertEquals(12000.0, $res['days'][1]['directCompanyBankTotal']);
         $this->assertEquals(15000.0, $res['days'][2]['directCompanyBankTotal']);
         $this->assertEquals(10000.0, $res['days'][3]['directCompanyBankTotal']);
+
+        foreach ([1 => [8000.0, 12000.0], 2 => [9000.0, 15000.0], 3 => [7000.0, 10000.0]] as $day => [$shopCash, $directBank]) {
+            $this->assertEquals($shopCash + $directBank, $res['days'][$day]['totalSales']);
+            $this->assertEquals($shopCash, $res['days'][$day]['cashCollectedAtShop']);
+            $this->assertEquals($shopCash, $res['days'][$day]['netSettlementDelta']);
+            $this->assertEquals($shopCash, $res['days'][$day]['itemDetails'][$cashSalesSetting->id]['settlement_delta']);
+            $this->assertEquals(0.0, $res['days'][$day]['itemDetails'][$paytmSetting->id]['settlement_delta']);
+            $this->assertEquals($directBank, $res['days'][$day]['bankBreakdown'][0]['amount']);
+        }
+
+        $this->assertDatabaseCount('shop_ledger_transactions', 0);
     }
 
     public function test_demo_page_respects_saved_header_groups_and_does_not_collapse_them(): void

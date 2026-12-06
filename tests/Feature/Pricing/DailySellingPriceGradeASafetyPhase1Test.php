@@ -703,6 +703,7 @@ final class DailySellingPriceGradeASafetyPhase1Test extends TestCase
 
         $product = Product::factory()->create([
             'category_id' => $this->category->id,
+            'unit' => 'kg',
             'base_price' => 100.00,
         ]);
 

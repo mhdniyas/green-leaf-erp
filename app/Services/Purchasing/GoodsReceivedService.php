@@ -25,6 +25,7 @@ use App\Models\Supplier;
 use App\Models\User;
 use App\Repositories\Inventory\StockBatchRepository;
 use App\Repositories\Purchasing\GoodsReceivedRepository;
+use App\Services\Inventory\LegacyStockMutationGuard;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
@@ -264,6 +265,7 @@ class GoodsReceivedService
     public function updateItems(GoodsReceived $grn, array $itemsData, int $userId): GoodsReceived
     {
         return DB::transaction(function () use ($grn, $itemsData, $userId): GoodsReceived {
+            $grn = GoodsReceived::query()->lockForUpdate()->findOrFail($grn->id);
             $user = User::find($userId);
             $userRole = $user?->roles?->pluck('name')->first() ?? 'user';
             $auditChanges = [];
@@ -284,6 +286,8 @@ class GoodsReceivedService
                 if ($difference == 0.0) {
                     continue;
                 }
+
+                LegacyStockMutationGuard::assertUnreceived($grn);
 
                 // Record audit detail
                 $auditChanges[] = [
@@ -372,6 +376,9 @@ class GoodsReceivedService
     public function update(GoodsReceived $grn, GoodsReceivedData $data, int $userId): GoodsReceived
     {
         return DB::transaction(function () use ($grn, $data, $userId): GoodsReceived {
+            $grn = GoodsReceived::query()->lockForUpdate()->findOrFail($grn->id);
+            LegacyStockMutationGuard::assertUnreceived($grn);
+
             $grn->update([
                 'received_at' => $data->receivedAt,
                 'transport_cost' => $data->transportCost,
@@ -851,10 +858,9 @@ class GoodsReceivedService
                             ]);
                         }
 
-                        StockMovement::query()
-                            ->where('batch_id', $batch->id)
-                            ->where('type', StockMovementType::In->value)
-                            ->delete();
+                        if ($batch->stockMovements()->exists()) {
+                            LegacyStockMutationGuard::reject();
+                        }
 
                         $batch->update(['total_kg' => 0.0, 'status' => BatchStatus::Closed]);
                         $batch->delete();

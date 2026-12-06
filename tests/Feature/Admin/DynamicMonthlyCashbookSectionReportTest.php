@@ -21,6 +21,7 @@ use App\Models\Supplier;
 use App\Models\User;
 use App\Services\Cashbook\CashbookShopSyncService;
 use App\Services\Cashbook\MonthlyReport\DynamicSectionReportService;
+use App\Support\CashbookAccess;
 use Database\Seeders\Cashbook\LedgerEntryTypeSeeder;
 use Database\Seeders\Cashbook\ShopConfigPresetSeeder;
 use Database\Seeders\RolePermissionSeeder;
@@ -125,6 +126,7 @@ class DynamicMonthlyCashbookSectionReportTest extends TestCase
     {
         $accountsUser = User::factory()->create();
         $accountsUser->assignRole('accounts');
+        $accountsUser->givePermissionTo(CashbookAccess::ReportsView);
 
         $response = $this->actingAs($accountsUser)->get(route('admin.cashbook.monthly-report.section-reports', ['month' => '2026-09']));
 
@@ -308,9 +310,30 @@ class DynamicMonthlyCashbookSectionReportTest extends TestCase
 
     public function test_daily_totals_equal_monthly_totals_for_every_section(): void
     {
+        $filter = PurchaseProductFilter::create(['name' => 'Daily Reconciliation', 'is_active' => true]);
+        $product = Product::factory()->create();
+        PurchaseProductFilterItem::create(['filter_id' => $filter->id, 'product_id' => $product->id]);
+        foreach (['2026-09-10' => 100.0, '2026-09-11' => 200.0] as $date => $amount) {
+            $cart = PurchaserCart::create([
+                'cart_number' => 'DAILY-'.$date, 'cart_type' => 'invoice',
+                'user_id' => $this->purchaser->id, 'business_date' => $date, 'status' => 'submitted',
+            ]);
+            PurchaserCartItem::create([
+                'purchaser_cart_id' => $cart->id, 'product_id' => $product->id,
+                'product_name' => $product->name, 'quantity' => 1, 'unit_price' => $amount,
+                'line_total' => $amount, 'item_net' => $amount, 'item_gross' => $amount,
+            ]);
+            PurchaseInvoice::factory()->create([
+                'supplier_id' => $this->vendor->id, 'purchaser_cart_id' => $cart->id,
+                'amount' => $amount, 'discount_amount' => 0, 'paid_amount' => 0,
+                'payment_method' => 'Cash', 'status' => 'pending', 'created_at' => $date,
+            ]);
+        }
         $service = app(DynamicSectionReportService::class);
         $report = $service->buildReport(['month' => '2026-09']);
 
+        $this->assertNotEmpty($report['sections']);
+        $this->assertEquals(300.0, collect($report['sections'])->sum(fn ($section) => $section['summary']['purchases'] ?? 0));
         foreach ($report['sections'] as $sec) {
             if ($sec['type'] === 'trading') {
                 $sumDailySales = round(array_sum(array_column($sec['daily_rows'], 'sale')), 2);

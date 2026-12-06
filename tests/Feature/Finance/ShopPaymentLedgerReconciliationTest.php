@@ -8,6 +8,7 @@ use App\Models\Account;
 use App\Models\Cashbook\CompanyAccount;
 use App\Models\Cashbook\CompanyAccountStatementEntry;
 use App\Models\Cashbook\LedgerEntryType;
+use App\Models\Cashbook\ShopLedgerEntrySetting;
 use App\Models\Cashbook\ShopLedgerProfile;
 use App\Models\Cashbook\ShopLedgerTransaction;
 use App\Models\Cashbook\ShopPaymentLedgerAllocation;
@@ -76,21 +77,45 @@ class ShopPaymentLedgerReconciliationTest extends TestCase
             LedgerEntryType::query()->firstOrCreate(['code' => $entryType['code']], $entryType + ['active' => true]);
         }
 
+        ShopLedgerEntrySetting::query()->create([
+            'shop_id' => $this->shop->id,
+            'entry_type_id' => LedgerEntryType::query()->where('code', 'rent_expense')->value('id'),
+            'version' => 1,
+            'effective_from' => today()->toDateString(),
+            'enabled' => true,
+            'default_funding_source' => 'sales',
+            'allowed_funding_sources' => ['sales'],
+            'include_in_expense' => true,
+            'include_in_pl' => true,
+            'settlement_behavior' => 'decrease',
+            'petty_behavior' => 'none',
+            'company_pending_behavior' => 'none',
+        ]);
+
         $this->ledgerService = app(DailyLedgerService::class);
         $this->paymentService = app(CompanyPaymentReconciliationService::class);
     }
 
-    public function test_finalized_payment_reconciles_rows_once_without_new_company_accounting(): void
+    public function test_finalized_payment_allocates_configured_expenses_without_duplicate_company_accounting(): void
     {
-        $credit = $this->ledgerEntry($this->shop, 'cash_sales', 180000.00, 'none');
-        $debit = $this->ledgerEntry($this->shop, 'rent_expense', 30000.00, 'sales');
+        $this->ledgerEntry($this->shop, 'cash_sales', 180000.00, 'none');
+        $firstExpense = $this->ledgerEntry($this->shop, 'rent_expense', 20000.00, 'sales');
+        $secondExpense = $this->ledgerEntry($this->shop, 'rent_expense', 10000.00, 'sales');
         $payment = $this->finalizedPayment(150000.00);
         $journalCount = JournalEntry::query()->count();
         $statementCount = CompanyAccountStatementEntry::query()->count();
 
-        $payload = $this->allocationPayload($payment, $credit, 180000.00, $debit, 30000.00);
+        $payload = [
+            'payment_request_id' => $payment->id,
+            'month' => today()->format('Y-m'),
+            'allocations' => [
+                ['ledger_transaction_id' => $firstExpense->id, 'amount' => 20000.00],
+                ['ledger_transaction_id' => $secondExpense->id, 'amount' => 10000.00],
+            ],
+        ];
         $this->actingAs($this->admin)
-            ->post(route('admin.cashbook.shop.accept-payment.reconcile', $this->profile->uuid), $payload)
+            ->post(route('admin.cashbook.shop.allocate-payment', $this->profile->uuid), $payload)
+            ->assertSessionHasNoErrors()
             ->assertRedirect();
 
         $this->assertDatabaseCount('shop_payment_ledger_allocations', 2);
@@ -107,10 +132,13 @@ class ShopPaymentLedgerReconciliationTest extends TestCase
             ->closing_shop_position);
 
         $this->actingAs($this->admin)
-            ->post(route('admin.cashbook.shop.accept-payment.reconcile', $this->profile->uuid), $payload)
-            ->assertRedirect();
+            ->post(route('admin.cashbook.shop.allocate-payment', $this->profile->uuid), $payload)
+            ->assertSessionHasErrors('allocations');
 
         $this->assertDatabaseCount('shop_payment_ledger_allocations', 2);
+        $this->assertSame(30000.00, (float) ShopPaymentLedgerAllocation::query()->sum('amount'));
+        $this->assertSame($journalCount, JournalEntry::query()->count());
+        $this->assertSame($statementCount, CompanyAccountStatementEntry::query()->count());
         $this->assertSame(1, ShopLedgerTransaction::query()
             ->where('reference_type', ShopInvoicePaymentRequest::class)
             ->where('reference_id', $payment->id)
@@ -119,27 +147,37 @@ class ShopPaymentLedgerReconciliationTest extends TestCase
 
     public function test_partial_row_remains_open_and_cross_shop_rows_are_rejected(): void
     {
-        $credit = $this->ledgerEntry($this->shop, 'cash_sales', 200000.00, 'none');
-        $debit = $this->ledgerEntry($this->shop, 'rent_expense', 50000.00, 'sales');
+        $this->ledgerEntry($this->shop, 'cash_sales', 200000.00, 'none');
+        $expense = $this->ledgerEntry($this->shop, 'rent_expense', 50000.00, 'sales');
         $payment = $this->finalizedPayment(150000.00);
-        $foreignCredit = $this->ledgerEntry(Shop::factory()->create(), 'cash_sales', 200000.00, 'none');
+        $foreignExpense = $this->ledgerEntry(Shop::factory()->create(), 'rent_expense', 50000.00, 'sales');
 
         $this->actingAs($this->admin)
-            ->post(route('admin.cashbook.shop.accept-payment.reconcile', $this->profile->uuid), $this->allocationPayload($payment, $foreignCredit, 200000.00, $debit, 50000.00))
-            ->assertSessionHasErrors('allocations');
+            ->post(route('admin.cashbook.shop.allocate-payment', $this->profile->uuid), [
+                'payment_request_id' => $payment->id,
+                'allocations' => [['ledger_transaction_id' => $foreignExpense->id, 'amount' => 25000.00]],
+            ])
+            ->assertSessionHasErrors([
+                'allocations' => 'Selected settlement transactions must belong to the same shop as the payment.',
+            ]);
         $this->assertDatabaseCount('shop_payment_ledger_allocations', 0);
 
         $this->actingAs($this->admin)
-            ->post(route('admin.cashbook.shop.accept-payment.reconcile', $this->profile->uuid), [
-                'payment_ref' => $payment->secureRouteKey(),
+            ->post(route('admin.cashbook.shop.allocate-payment', $this->profile->uuid), [
+                'payment_request_id' => $payment->id,
                 'month' => today()->format('Y-m'),
-                'allocations' => [['ledger_ref' => $credit->secureRouteKey(), 'amount' => 150000.00]],
+                'allocations' => [['ledger_transaction_id' => $expense->id, 'amount' => 25000.00]],
             ])
+            ->assertSessionHasNoErrors()
             ->assertRedirect();
 
-        $this->assertSame(150000.00, (float) ShopPaymentLedgerAllocation::query()
-            ->where('shop_ledger_transaction_id', $credit->id)
+        $this->assertSame(25000.00, (float) ShopPaymentLedgerAllocation::query()
+            ->where('shop_ledger_transaction_id', $expense->id)
             ->value('amount'));
+        $this->assertSame(25000.00, (float) $expense->amount - (float) $expense->paymentLedgerAllocations()->sum('amount'));
+        $this->assertDatabaseMissing('shop_payment_ledger_allocations', [
+            'shop_ledger_transaction_id' => $foreignExpense->id,
+        ]);
     }
 
     public function test_workspace_requires_finalized_payment_and_uses_public_references(): void
@@ -254,19 +292,27 @@ class ShopPaymentLedgerReconciliationTest extends TestCase
         $this->assertDatabaseCount('cashbook_company_account_statement_entries', 0);
     }
 
-    public function test_shop_detail_and_payables_keep_payment_recording_on_the_scoped_workspace(): void
+    public function test_shop_detail_exposes_receipt_and_history_actions_and_account_balance_remains_a_report(): void
     {
         $this->actingAs($this->admin)
             ->get(route('admin.cashbook.shop.show', $this->profile->uuid))
             ->assertOk()
-            ->assertSee(route('admin.cashbook.shop.accept-payment', $this->profile->uuid), false);
+            ->assertSee('Sales Report')
+            ->assertSee(route('admin.cashbook.shop.overview', $this->profile->slug), false);
 
         $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.payables'))
+            ->get(route('admin.cashbook.shop.overview', $this->profile->uuid))
+            ->assertOk()
+            ->assertSee('Receive Shop Payment')
+            ->assertSee(route('admin.cashbook.shop.receive-payment', $this->profile->slug), false)
+            ->assertSee(route('admin.cashbook.shop.history.payments', $this->profile->slug), false);
+
+        $this->actingAs($this->admin)
+            ->get(route('admin.cashbook.account-balance'))
             ->assertOk()
             ->assertDontSee('accept-payment-form', false)
             ->assertDontSee('Accept Payment &amp; Settlement', false)
-            ->assertSee('Shop Payables Report');
+            ->assertSee('Shop Receivables');
     }
 
     public function test_scoped_payment_workspace_rejects_numeric_and_other_shop_references(): void
@@ -330,16 +376,17 @@ class ShopPaymentLedgerReconciliationTest extends TestCase
         }
 
         $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $this->profile->uuid, 'month' => today()->format('Y-m')]))
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->profile->uuid, 'month' => today()->format('Y-m')]))
             ->assertOk()
-            ->assertSee('Pending Payable to Company')
-            ->assertSee('Payment Received')
-            ->assertSee('Company → Shop Pending')
-            ->assertSee('GL Bill Pending')
-            ->assertSee('Current Net Balance')
-            ->assertSee('OVERVIEW-25')
-            ->assertDontSee('OVERVIEW-01')
-            ->assertSee(route('admin.cashbook.shop.accept-payment', ['shop' => $this->profile->uuid, 'month' => today()->format('Y-m')]), false);
+            ->assertSee('Shop Summary')
+            ->assertSee('Verified Payments Received')
+            ->assertSee('GL Bills')
+            ->assertSee('Net Operating Balance')
+            ->assertSee('Current Position')
+            ->assertViewHas('recentPayments', fn ($payments): bool => $payments->pluck('payment_reference')->all() === [
+                'OVERVIEW-25', 'OVERVIEW-24', 'OVERVIEW-23', 'OVERVIEW-22', 'OVERVIEW-21',
+            ])
+            ->assertSee(route('admin.cashbook.shop.history.payments', $this->profile->slug), false);
     }
 
     public function test_legacy_invoice_allocated_payment_is_rejected_before_shop_settlement_writes(): void
@@ -354,6 +401,12 @@ class ShopPaymentLedgerReconciliationTest extends TestCase
             'amount' => 500.00,
             'created_by' => $this->admin->id,
         ]);
+        $settlementCount = ShopLedgerTransaction::query()
+            ->where('reference_type', ShopInvoicePaymentRequest::class)
+            ->where('reference_id', $payment->id)
+            ->count();
+        $journalCount = JournalEntry::query()->count();
+        $statementCount = CompanyAccountStatementEntry::query()->count();
 
         $this->actingAs($this->admin)
             ->post(route('admin.cashbook.shop.accept-payment.reconcile', $this->profile->uuid), [
@@ -363,10 +416,13 @@ class ShopPaymentLedgerReconciliationTest extends TestCase
             ->assertSessionHasErrors('payment_ref');
 
         $this->assertDatabaseCount('shop_payment_ledger_allocations', 0);
-        $this->assertSame(0, ShopLedgerTransaction::query()
+        $this->assertSame(1, $settlementCount);
+        $this->assertSame($settlementCount, ShopLedgerTransaction::query()
             ->where('reference_type', ShopInvoicePaymentRequest::class)
             ->where('reference_id', $payment->id)
             ->count());
+        $this->assertSame($journalCount, JournalEntry::query()->count());
+        $this->assertSame($statementCount, CompanyAccountStatementEntry::query()->count());
     }
 
     public function test_shop_owner_payment_request_does_not_create_a_pre_finalization_settlement(): void
@@ -475,17 +531,5 @@ class ShopPaymentLedgerReconciliationTest extends TestCase
             'funding_source' => $fundingSource,
             'entered_by' => $this->admin->id,
         ])['transaction'];
-    }
-
-    private function allocationPayload(ShopInvoicePaymentRequest $payment, ShopLedgerTransaction $credit, float $creditAmount, ShopLedgerTransaction $debit, float $debitAmount): array
-    {
-        return [
-            'payment_ref' => $payment->secureRouteKey(),
-            'month' => today()->format('Y-m'),
-            'allocations' => [
-                ['ledger_ref' => $credit->secureRouteKey(), 'amount' => $creditAmount],
-                ['ledger_ref' => $debit->secureRouteKey(), 'amount' => $debitAmount],
-            ],
-        ];
     }
 }

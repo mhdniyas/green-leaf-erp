@@ -27,7 +27,7 @@
                 <div class="mt-2 grid gap-2">
                     <a href="{{ route('admin.cashbook.finance.income-expense', ['type' => 'expense']) }}" class="rounded-xl border border-slate-200 px-3 py-2 text-xs font-black text-slate-800 hover:bg-rose-50">Other Expense</a>
                     <a href="{{ route('admin.cashbook.finance.vendor-credit') }}" class="rounded-xl border border-slate-200 px-3 py-2 text-xs font-black text-slate-800 hover:bg-rose-50">Vendor Payment</a>
-                    <a href="{{ route('admin.cashbook.payables') }}" class="rounded-xl border border-slate-200 px-3 py-2 text-xs font-black text-slate-800 hover:bg-rose-50">Pay Payable</a>
+                    <a href="{{ route('admin.finance-v2.company-payables.index') }}" class="rounded-xl border border-slate-200 px-3 py-2 text-xs font-black text-slate-800 hover:bg-rose-50">Pay Payable</a>
                     <a href="{{ route('admin.cashbook.finance.purchase.purchasers') }}" class="rounded-xl border border-slate-200 px-3 py-2 text-xs font-black text-slate-800 hover:bg-rose-50">Purchasers</a>
                     <a href="{{ route('admin.cashbook.index') }}#tab-payments" class="rounded-xl border border-slate-200 px-3 py-2 text-xs font-black text-slate-800 hover:bg-rose-50">Shop Petty</a>
                     <a href="{{ route('admin.staff.payments.index') }}" class="rounded-xl border border-slate-200 px-3 py-2 text-xs font-black text-slate-800 hover:bg-rose-50">Salary Payment</a>
@@ -181,7 +181,7 @@
                     <a href="{{ route('admin.cashbook.finance.income-expense', ['type' => 'income']) }}" class="rounded-xl px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50">Other Income</a>
                     <a href="{{ route('admin.cashbook.finance.direct-sales') }}" class="rounded-xl px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50">Direct Sale</a>
                     <a href="{{ route('admin.cashbook.finance.income-expense', ['type' => 'expense']) }}" class="rounded-xl px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50">Other Expense</a>
-                    <a href="{{ route('admin.cashbook.payables') }}" class="rounded-xl px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50">Pay Payable</a>
+                    <a href="{{ route('admin.finance-v2.company-payables.index') }}" class="rounded-xl px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50">Pay Payable</a>
                     <a href="{{ route('admin.cashbook.finance.vendor-credit') }}" class="rounded-xl px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50">Vendor Payment</a>
                     <a href="{{ route('admin.cashbook.finance.purchase.purchasers') }}" class="rounded-xl px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50">Purchasers</a>
                     <a href="{{ route('admin.cashbook.index') }}#tab-payments" class="rounded-xl px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50">Shop Petty</a>

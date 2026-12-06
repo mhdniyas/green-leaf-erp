@@ -7,14 +7,12 @@ namespace App\Services\Inventory;
 use App\Enums\Inventory\BatchStatus;
 use App\Enums\Inventory\ProductGrade;
 use App\Enums\Inventory\StockMovementType;
-use App\Enums\Inventory\WastageReason;
 use App\Models\InventoryEmptyProcess;
 use App\Models\Product;
 use App\Models\StockAdjustment;
 use App\Models\StockBatch;
 use App\Models\StockMovement;
 use App\Models\Warehouse;
-use App\Models\WastageEntry;
 use App\Repositories\Inventory\StockMovementRepository;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
@@ -82,7 +80,7 @@ class StockAdjustmentService
                     notes: 'Physical count adjustment #'.$adjustment->id.': '.trim($notes),
                 );
 
-                return $adjustment;
+                return $this->recordMovementCutoff($adjustment);
             }
 
             $latestBatch = StockBatch::query()->where('product_id', $product->id)
@@ -124,8 +122,20 @@ class StockAdjustmentService
                 'notes' => ($variance > 0 ? 'Old stock adjustment' : 'Physical count adjustment').' #'.$adjustment->id.': '.trim($notes),
             ]);
 
-            return $adjustment;
+            return $this->recordMovementCutoff($adjustment);
         });
+    }
+
+    private function recordMovementCutoff(StockAdjustment $adjustment): StockAdjustment
+    {
+        $lastMovementId = StockMovement::query()
+            ->where('product_id', $adjustment->product_id)
+            ->when($adjustment->warehouse_id !== null, fn ($query) => $query->where('warehouse_id', $adjustment->warehouse_id))
+            ->max('id');
+
+        $adjustment->forceFill(['movement_cutoff_id' => (int) ($lastMovementId ?? 0)])->save();
+
+        return $adjustment;
     }
 
     /**
@@ -252,10 +262,18 @@ class StockAdjustmentService
     {
         return DB::transaction(function () use ($warehouse, $businessDate, $userId): int {
             Warehouse::query()->whereKey($warehouse->id)->lockForUpdate()->firstOrFail();
+            $startingGrades = $this->stockMovements->currentStockByProductAndGrade(
+                date: $businessDate,
+                warehouseId: $warehouse->id,
+            )->groupBy('product_id');
+
             $positiveTypes = [StockMovementType::In->value, StockMovementType::SaleReversal->value];
             $negativeTypes = [StockMovementType::Out->value, StockMovementType::Wastage->value, StockMovementType::Sale->value, StockMovementType::Adjustment->value];
             $lots = StockMovement::query()
                 ->where('warehouse_id', $warehouse->id)
+                ->whereDoesntHave('batch', fn ($query) => $query
+                    ->where('status', BatchStatus::Pending->value)
+                    ->orWhere('warehouse_receive_pending', true))
                 ->selectRaw(
                     'product_id, batch_id, grade, MAX(cost_per_unit) as cost_per_unit, '.
                     'SUM(CASE WHEN type IN (?, ?) THEN quantity WHEN type IN (?, ?, ?, ?) THEN -quantity ELSE 0 END) as available_quantity',
@@ -274,18 +292,15 @@ class StockAdjustmentService
                 ->get();
 
             foreach ($pendingBatches as $batch) {
-                $writtenOff = (float) StockMovement::query()
-                    ->where('batch_id', $batch->id)
-                    ->where('grade', ProductGrade::Unsorted->value)
-                    ->whereIn('type', [StockMovementType::Wastage->value, StockMovementType::Adjustment->value])
-                    ->sum('quantity');
-                $availableQuantity = max(0.0, (float) $batch->remaining_qty - $writtenOff);
+                $this->ledger->recordBatchReceiptIfMissing($batch, $userId, $batch->created_at);
+                $availableQuantity = $this->ledger->batchLedgerAvailableQty($batch);
+                $batchGrade = ProductGrade::tryResolve($batch->purchase_grade) ?? ProductGrade::Unsorted;
 
                 if ($availableQuantity > 0.0001) {
                     $lots->push((object) [
                         'product_id' => $batch->product_id,
                         'batch_id' => $batch->id,
-                        'grade' => ProductGrade::Unsorted->value,
+                        'grade' => $batchGrade->value,
                         'cost_per_unit' => $batch->cost_per_kg,
                         'available_quantity' => $availableQuantity,
                     ]);
@@ -314,6 +329,7 @@ class StockAdjustmentService
 
             $adjustmentCount = 0;
             $handledProductIds = [];
+            $resetAdjustments = collect();
 
             foreach ($lots->groupBy('product_id') as $productId => $productLots) {
                 $systemQty = round((float) $productLots->sum('available_quantity'), 3);
@@ -343,6 +359,7 @@ class StockAdjustmentService
                     ]);
                 }
 
+                $resetAdjustments->push($adjustment);
                 $handledProductIds[] = $productId;
                 $adjustmentCount++;
             }
@@ -361,7 +378,7 @@ class StockAdjustmentService
 
                 $currentQty = round((float) $row->current_stock, 3);
                 if (abs($currentQty) > 0.0001) {
-                    StockAdjustment::query()->create([
+                    $adjustment = StockAdjustment::query()->create([
                         'product_id' => $productId,
                         'warehouse_id' => $warehouse->id,
                         'created_by' => $userId,
@@ -372,9 +389,32 @@ class StockAdjustmentService
                         'category' => $currentQty > 0 ? 'wastage' : 'negative_reconciliation',
                         'notes' => 'Warehouse reset baseline isolation to zero.',
                     ]);
+                    $resetAdjustments->push($adjustment);
                     $handledProductIds[] = $productId;
                     $adjustmentCount++;
                 }
+            }
+
+            foreach ($handledProductIds as $productId) {
+                $gradeQuantities = ($startingGrades[$productId] ?? collect())->pluck('current_stock', 'grade');
+                foreach (ProductGrade::cases() as $grade) {
+                    $quantity = (float) ($gradeQuantities[$grade->value] ?? 0.0);
+                    $resetAdjustments->push(StockAdjustment::query()->create([
+                        'product_id' => $productId,
+                        'warehouse_id' => $warehouse->id,
+                        'grade' => $grade->value,
+                        'created_by' => $userId,
+                        'business_date' => Carbon::parse($businessDate)->toDateString(),
+                        'system_qty' => $quantity,
+                        'counted_qty' => 0,
+                        'variance_qty' => -$quantity,
+                        'category' => $quantity < 0 ? 'negative_reconciliation' : 'wastage',
+                        'notes' => 'Warehouse reset grade baseline isolation to zero.',
+                    ]));
+                }
+            }
+            foreach ($resetAdjustments as $adjustment) {
+                $this->recordMovementCutoff($adjustment);
             }
 
             return $adjustmentCount;
@@ -383,137 +423,6 @@ class StockAdjustmentService
 
     public function emptyProductInventory(int $productId, int $userId): bool
     {
-        return DB::transaction(function () use ($productId, $userId): bool {
-            $stockRows = $this->stockMovements->currentStockByProductAndGrade(null, null, null, '', $productId);
-            if ($stockRows->isEmpty()) {
-                return true;
-            }
-
-            $positiveTypes = [StockMovementType::In->value, StockMovementType::SaleReversal->value];
-            $negativeTypes = [StockMovementType::Out->value, StockMovementType::Wastage->value, StockMovementType::Sale->value, StockMovementType::Adjustment->value];
-            $lots = StockMovement::query()->where('product_id', $productId)
-                ->whereDoesntHave('batch', fn ($batchQuery) => $batchQuery->where('status', BatchStatus::Pending->value))
-                ->whereDoesntHave('batch', fn ($batchQuery) => $batchQuery->where('warehouse_receive_pending', true))
-                ->selectRaw('batch_id, warehouse_id, grade, MAX(cost_per_unit) as cost_per_unit, SUM(CASE WHEN type IN (?, ?) THEN quantity WHEN type IN (?, ?, ?, ?) THEN -quantity ELSE 0 END) as available_quantity', [...$positiveTypes, ...$negativeTypes])
-                ->groupBy('batch_id', 'warehouse_id', 'grade')->havingRaw('available_quantity > 0.0001')->lockForUpdate()->get();
-            $pending = StockBatch::query()->where('product_id', $productId)->where('status', BatchStatus::Pending->value)->where('warehouse_receive_pending', false)->lockForUpdate()->get();
-            foreach ($pending as $batch) {
-                $available = $this->ledger->batchLedgerAvailableQty($batch);
-                $batchGrade = ProductGrade::tryResolve($batch->purchase_grade) ?? ProductGrade::Unsorted;
-                if ($available > 0.0001) {
-                    $lots->push((object) [
-                        'batch_id' => $batch->id,
-                        'warehouse_id' => $batch->warehouse_id,
-                        'grade' => $batchGrade->value,
-                        'cost_per_unit' => $batch->cost_per_kg,
-                        'available_quantity' => $available,
-                    ]);
-
-                    WastageEntry::create([
-                        'product_id' => $productId,
-                        'batch_id' => $batch->id,
-                        'recorded_by' => $userId,
-                        'grade' => $batchGrade->value,
-                        'quantity' => $available,
-                        'cost_per_kg' => (float) $batch->cost_per_kg,
-                        'reason' => WastageReason::Unsold->value,
-                        'wastage_date' => now()->toDateString(),
-                        'notes' => 'Global inventory empty process: balance reset to zero',
-                    ]);
-                }
-
-                // Close pending batch so it is not counted in unsorted stock
-                $batch->update([
-                    'status' => BatchStatus::Closed,
-                    'notes' => trim(($batch->notes ?? '').' [Closed during inventory empty process]'),
-                ]);
-            }
-
-            // Close unconfirmed receive-pending batches for this product so they do not inject stock post-reset
-            StockBatch::query()
-                ->where('product_id', $productId)
-                ->where('status', BatchStatus::Pending->value)
-                ->where('warehouse_receive_pending', true)
-                ->lockForUpdate()
-                ->get()
-                ->each(function (StockBatch $batch): void {
-                    $batch->update([
-                        'status' => BatchStatus::Closed,
-                        'notes' => trim(($batch->notes ?? '').' [Closed unconfirmed batch during inventory empty process]'),
-                    ]);
-                });
-
-            foreach ($lots as $lot) {
-                $availableQuantity = (float) $lot->available_quantity;
-                if ($availableQuantity <= 0.0001) {
-                    continue;
-                }
-                StockMovement::create([
-                    'product_id' => $productId,
-                    'batch_id' => $lot->batch_id,
-                    'warehouse_id' => $lot->warehouse_id,
-                    'created_by' => $userId,
-                    'grade' => $lot->grade,
-                    'type' => StockMovementType::Wastage->value,
-                    'quantity' => $availableQuantity,
-                    'cost_per_unit' => (float) $lot->cost_per_unit,
-                    'notes' => 'Global inventory empty process: balance reset to zero',
-                ]);
-            }
-
-            // Create baseline StockAdjustment records for all warehouses and grades where the product had stock
-            $gradesBaselined = [];
-            foreach ($stockRows as $row) {
-                $systemQty = round((float) $row->current_stock, 3);
-                $whId = $row->warehouse_id ?? null;
-                $rowGrade = $row->grade ?? null;
-                $gradesBaselined[] = $rowGrade;
-
-                StockAdjustment::query()->create([
-                    'product_id' => $productId,
-                    'warehouse_id' => $whId,
-                    'grade' => $rowGrade,
-                    'created_by' => $userId,
-                    'business_date' => now()->toDateString(),
-                    'system_qty' => $systemQty,
-                    'counted_qty' => 0,
-                    'variance_qty' => -$systemQty,
-                    'category' => $systemQty >= 0 ? 'wastage' : 'negative_reconciliation',
-                    'notes' => 'Global inventory empty process: baseline reset to zero',
-                ]);
-            }
-
-            // If Unsorted (U) was not in stockRows, also baseline U to prevent orphaned movements
-            if (! in_array(ProductGrade::Unsorted->value, $gradesBaselined, true)) {
-                StockAdjustment::query()->create([
-                    'product_id' => $productId,
-                    'warehouse_id' => null,
-                    'grade' => ProductGrade::Unsorted->value,
-                    'created_by' => $userId,
-                    'business_date' => now()->toDateString(),
-                    'system_qty' => 0,
-                    'counted_qty' => 0,
-                    'variance_qty' => 0,
-                    'category' => 'wastage',
-                    'notes' => 'Global inventory empty process: baseline reset to zero',
-                ]);
-            }
-
-            // Also create a null-grade adjustment to supersede any legacy adjustments in the all group
-            StockAdjustment::query()->create([
-                'product_id' => $productId,
-                'warehouse_id' => null,
-                'grade' => null,
-                'created_by' => $userId,
-                'business_date' => now()->toDateString(),
-                'system_qty' => 0,
-                'counted_qty' => 0,
-                'variance_qty' => 0,
-                'category' => 'wastage',
-                'notes' => 'Global inventory empty process: baseline reset to zero',
-            ]);
-
-            return true;
-        });
+        LegacyStockMutationGuard::reject();
     }
 }

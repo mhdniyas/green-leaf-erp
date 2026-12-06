@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace Tests\Feature\Purchasing;
 
 use App\Enums\Purchasing\POStatus;
+use App\Models\GoodsReceived;
 use App\Models\PurchaseOrder;
+use App\Models\StockBatch;
 use App\Models\Supplier;
 use App\Models\User;
 use Database\Seeders\RolePermissionSeeder;
@@ -72,6 +74,9 @@ class PurchaseOrderFilterTest extends TestCase
             'status' => POStatus::Draft,
         ]);
 
+        $this->confirmReceipt($poReceived);
+        $this->confirmReceipt($poClosed);
+
         $response = $this->getJson('/api/v1/purchasing/orders?status=pending');
 
         $response->assertOk()
@@ -104,6 +109,9 @@ class PurchaseOrderFilterTest extends TestCase
             'status' => POStatus::Closed,
         ]);
 
+        $this->confirmReceipt($poReceived);
+        $this->confirmReceipt($poClosed);
+
         $response = $this->getJson('/api/v1/purchasing/orders?status=received');
 
         $response->assertOk()
@@ -120,10 +128,14 @@ class PurchaseOrderFilterTest extends TestCase
     {
         Sanctum::actingAs($this->receiver);
 
-        PurchaseOrder::factory()->count(5)->create([
+        $orders = PurchaseOrder::factory()->count(5)->create([
             'supplier_id' => $this->supplier->id,
             'status' => POStatus::Received,
         ]);
+
+        foreach ($orders as $order) {
+            $this->confirmReceipt($order);
+        }
 
         $response = $this->getJson('/api/v1/purchasing/orders?status=received&per_page=2&page=1');
 
@@ -135,5 +147,16 @@ class PurchaseOrderFilterTest extends TestCase
             ->assertJsonPath('meta.last_page', 3);
 
         $this->assertCount(2, $response->json('data'));
+    }
+
+    private function confirmReceipt(PurchaseOrder $order): void
+    {
+        $receipt = GoodsReceived::factory()->create(['purchase_order_id' => $order->id, 'status' => 'approved']);
+        StockBatch::factory()->create([
+            'goods_received_id' => $receipt->id,
+            'warehouse_receive_pending' => false,
+            'warehouse_confirmed_at' => now(),
+            'warehouse_confirmed_by' => $this->receiver->id,
+        ]);
     }
 }

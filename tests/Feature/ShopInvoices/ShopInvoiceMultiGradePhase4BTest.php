@@ -20,6 +20,7 @@ use App\Services\Cashbook\CashbookShopSyncService;
 use App\Services\Pricing\ApprovedDailyPriceResolver;
 use App\Services\Purchasing\PurchaserBusinessDayService;
 use App\Services\Requisition\MultiGradeOrderGate;
+use App\Services\ShopInvoices\ShopCreditNoteService;
 use App\Services\ShopInvoices\ShopInvoiceIntegrityValidator;
 use App\Services\ShopInvoices\ShopInvoiceService;
 use Database\Seeders\Cashbook\LedgerEntryTypeSeeder;
@@ -233,7 +234,7 @@ final class ShopInvoiceMultiGradePhase4BTest extends TestCase
         $this->assertSame(400.0, (float) $invoice2->final_total);
     }
 
-    public function test_04_existing_invoice_editing_and_credit_notes(): void
+    public function test_04_generated_invoice_rejects_direct_edit_and_uses_credit_note(): void
     {
         $this->approvePrice($this->product, 'A', 40.0, 38.0, 35.0);
 
@@ -247,21 +248,36 @@ final class ShopInvoiceMultiGradePhase4BTest extends TestCase
         $invoice = $this->shopInvoiceService->synchronizeOrderInvoice($order, $this->admin->id);
         $invoiceItem = $invoice->items->first();
 
-        // Adjust item from 10 to 8 kg at 40
-        $updated = $this->shopInvoiceService->updateItemFinalQuantityAndPrice(
-            $invoice,
-            $invoiceItem,
-            8.0,
-            40.0,
-            $this->admin->id,
-            'Adjustment for damage.'
-        );
+        $originalInvoice = $invoice->fresh()->getAttributes();
+        $originalItem = $invoiceItem->fresh()->getAttributes();
 
-        $this->assertSame(320.0, (float) $updated->final_total);
-        $summary = $updated->creditNoteSummary();
-        $this->assertTrue($summary['has_changes']);
-        $this->assertSame(-80.0, (float) $summary['net_difference']);
-        $this->assertSame('Tomato H', $summary['rows']->first()['product_name']);
+        try {
+            $this->shopInvoiceService->updateItemFinalQuantityAndPrice(
+                $invoice, $invoiceItem, 8.0, 40.0, $this->admin->id, 'Adjustment for damage.',
+            );
+            $this->fail('Generated invoice items must reject direct edits.');
+        } catch (ValidationException $exception) {
+            $this->assertArrayHasKey('invoice', $exception->errors());
+        }
+
+        $service = app(ShopCreditNoteService::class);
+        $draft = $service->createDraft($invoice, [
+            'reason_type' => 'damage_wastage',
+            'inventory_action' => 'none',
+            'items' => [[
+                'shop_invoice_item_id' => $invoiceItem->id,
+                'adjusted_quantity' => 2,
+            ]],
+        ], $this->admin->id);
+        $approved = $service->approve($draft, $this->admin);
+
+        $this->assertTrue($approved->isApproved());
+        $this->assertSame(80.0, (float) $approved->total_credit_amount);
+        $this->assertSame($originalInvoice, $invoice->fresh()->getAttributes());
+        $this->assertSame($originalItem, $invoiceItem->fresh()->getAttributes());
+        $this->assertSame(320.0, $invoice->fresh()->effectiveFinalTotal());
+        $this->assertSame(320.0, $invoice->fresh()->effectiveBalanceAmount());
+        $this->assertSame(8.0, $service->cumulativeAdjustmentsForInvoiceItem($invoiceItem)['active']['effective_quantity']);
     }
 
     public function test_05_existing_pdf_invoice_output_has_no_grade_suffix_for_single_grade_a(): void
@@ -416,14 +432,22 @@ final class ShopInvoiceMultiGradePhase4BTest extends TestCase
         $this->assertSame(525.0, (float) $invoice->subtotal);
         $this->assertSame(525.0, (float) $invoice->final_total);
 
-        // Apply discount of 25
-        $discounted = $this->shopInvoiceService->applyAdminDiscount($invoice, [
-            'discount_total' => 25.0,
-            'discount_note' => 'Combined volume discount.',
+        $service = app(ShopCreditNoteService::class);
+        $draft = $service->createDraft($invoice, [
+            'reason_type' => 'price_correction',
+            'inventory_action' => 'none',
+            'notes' => 'Combined volume discount.',
+            'items' => [[
+                'shop_invoice_item_id' => $invoice->items->first()->id,
+                'line_credit_amount' => 25,
+            ]],
         ], $this->admin->id);
+        $service->approve($draft, $this->admin);
 
-        $this->assertSame(500.0, (float) $discounted->final_total);
-        $this->assertSame(500.0, (float) $discounted->balance_amount);
+        $this->assertSame(525.0, (float) $invoice->fresh()->final_total);
+        $this->assertSame(0.0, (float) $invoice->fresh()->discount_total);
+        $this->assertSame(500.0, $invoice->fresh()->effectiveFinalTotal());
+        $this->assertSame(500.0, $invoice->fresh()->effectiveBalanceAmount());
     }
 
     public function test_12_saving_or_syncing_again_does_not_duplicate_or_delete_grade_lines(): void
@@ -455,7 +479,7 @@ final class ShopInvoiceMultiGradePhase4BTest extends TestCase
         $this->assertSame(525.0, (float) $invoice3->final_total);
     }
 
-    public function test_13_updating_grade_b_does_not_affect_grade_a(): void
+    public function test_13_grade_b_credit_note_does_not_affect_grade_a_or_original_lines(): void
     {
         $this->approvePrice($this->product, 'A', 40.0, 38.0, 35.0);
         $this->approvePrice($this->product, 'B', 25.0, 24.0, 22.0);
@@ -469,32 +493,38 @@ final class ShopInvoiceMultiGradePhase4BTest extends TestCase
         $this->createOrderItem($order, $this->product, 'B', 5.0, 5.0);
 
         $invoice = $this->shopInvoiceService->synchronizeOrderInvoice($order, $this->admin->id);
+        $itemA = $invoice->items->firstWhere('product_grade', 'A');
         $itemB = $invoice->items->firstWhere('product_grade', 'B');
+        $originalA = $itemA->fresh()->getAttributes();
+        $originalB = $itemB->fresh()->getAttributes();
 
-        // Update Grade B qty from 5.0 to 3.0 at rate 25
-        $updated = $this->shopInvoiceService->updateItemFinalQuantityAndPrice(
-            $invoice,
-            $itemB,
-            3.0,
-            25.0,
-            $this->admin->id,
-            'Grade B partial shortage adjustment.'
-        );
+        $service = app(ShopCreditNoteService::class);
+        $draft = $service->createDraft($invoice, [
+            'reason_type' => 'shortage',
+            'inventory_action' => 'none',
+            'notes' => 'Grade B partial shortage adjustment.',
+            'items' => [[
+                'shop_invoice_item_id' => $itemB->id,
+                'product_grade' => 'B',
+                'revised_quantity' => 3,
+            ]],
+        ], $this->admin->id);
+        $approved = $service->approve($draft, $this->admin);
 
-        $itemA = $updated->items->firstWhere('product_grade', 'A');
-        $itemBUpdated = $updated->items->firstWhere('product_grade', 'B');
-
-        $this->assertSame(10.0, (float) $itemA->approved_qty);
-        $this->assertSame(40.0, (float) $itemA->unit_price);
-        $this->assertSame(400.0, (float) $itemA->final_line_total);
-
-        $this->assertSame(3.0, (float) $itemBUpdated->delivered_qty);
-        $this->assertSame(2.0, (float) $itemBUpdated->shortage_qty);
-        $this->assertSame(25.0, (float) $itemBUpdated->unit_price);
-        $this->assertSame(75.0, (float) $itemBUpdated->final_line_total);
-
-        // 400 + 75 = 475
-        $this->assertSame(475.0, (float) $updated->final_total);
+        $this->assertSame($originalA, $itemA->fresh()->getAttributes());
+        $this->assertSame($originalB, $itemB->fresh()->getAttributes());
+        $this->assertCount(1, $approved->items);
+        $this->assertSame($itemB->id, $approved->items->first()->shop_invoice_item_id);
+        $this->assertSame('B', $approved->items->first()->product_grade);
+        $effectiveA = $service->cumulativeAdjustmentsForInvoiceItem($itemA)['active'];
+        $effectiveB = $service->cumulativeAdjustmentsForInvoiceItem($itemB)['active'];
+        $this->assertSame(10.0, $effectiveA['effective_quantity']);
+        $this->assertSame(400.0, $effectiveA['effective_line_total']);
+        $this->assertSame(3.0, $effectiveB['effective_quantity']);
+        $this->assertSame(75.0, $effectiveB['effective_line_total']);
+        $this->assertSame(525.0, (float) $invoice->fresh()->final_total);
+        $this->assertSame(475.0, $invoice->fresh()->effectiveFinalTotal());
+        $this->assertSame(475.0, $invoice->fresh()->effectiveBalanceAmount());
     }
 
     public function test_14_correct_partial_delivery_and_shortage_calculations(): void
@@ -542,7 +572,7 @@ final class ShopInvoiceMultiGradePhase4BTest extends TestCase
     public function test_15_grade_specific_credit_note_at_original_invoice_rate(): void
     {
         $this->approvePrice($this->product, 'A', 40.0, 38.0, 35.0);
-        $this->approvePrice($this->product, 'B', 25.0, 24.0, 22.0);
+        $priceB = $this->approvePrice($this->product, 'B', 25.0, 24.0, 22.0);
 
         $order = ShopOrder::factory()->approved()->create([
             'shop_id' => $this->shopA->id,
@@ -555,29 +585,35 @@ final class ShopInvoiceMultiGradePhase4BTest extends TestCase
         $invoice = $this->shopInvoiceService->synchronizeOrderInvoice($order, $this->admin->id);
         $itemB = $invoice->items->firstWhere('product_grade', 'B');
 
-        // Adjust Grade B from 5 to 4 kg
-        $updated = $this->shopInvoiceService->updateItemFinalQuantityAndPrice(
-            $invoice,
-            $itemB,
-            4.0,
-            25.0,
-            $this->admin->id,
-            '1kg damaged Grade B returned.'
-        );
+        $originalB = $itemB->fresh()->getAttributes();
+        $priceB->update(['price_a' => 99.0, 'price_b' => 98.0, 'price_c' => 97.0]);
 
-        $summary = $updated->creditNoteSummary();
-        $this->assertTrue($summary['has_changes']);
-        $this->assertSame(-25.0, (float) $summary['net_difference']);
-        $this->assertSame(525.0, (float) $summary['previous_invoice_total']);
-        $this->assertSame(500.0, (float) $summary['revised_invoice_total']);
+        $service = app(ShopCreditNoteService::class);
+        $draft = $service->createDraft($invoice, [
+            'reason_type' => 'damage_wastage',
+            'inventory_action' => 'none',
+            'notes' => '1kg damaged Grade B adjustment.',
+            'items' => [[
+                'shop_invoice_item_id' => $itemB->id,
+                'product_grade' => 'B',
+                'adjusted_quantity' => 1,
+            ]],
+        ], $this->admin->id);
+        $approved = $service->approve($draft, $this->admin);
 
-        $row = $summary['rows']->first();
-        $this->assertSame('B', $row['product_grade']);
-        $this->assertSame('Tomato H — Grade B', $row['product_name']);
-        $this->assertSame(25.0, (float) $row['rate']);
-        $this->assertSame(5.0, (float) $row['previous_qty']);
-        $this->assertSame(4.0, (float) $row['revised_qty']);
-        $this->assertSame(-25.0, (float) $row['difference']);
+        $row = $approved->items->first();
+        $this->assertSame('B', $row->product_grade);
+        $this->assertSame('Tomato H', $row->product_name);
+        $this->assertSame(25.0, (float) $row->original_unit_price);
+        $this->assertSame(25.0, (float) $row->adjusted_unit_price);
+        $this->assertSame(5.0, (float) $row->original_quantity);
+        $this->assertSame(1.0, (float) $row->adjusted_quantity);
+        $this->assertSame(25.0, (float) $row->line_credit_amount);
+        $this->assertSame($originalB, $itemB->fresh()->getAttributes());
+        $this->assertSame(4.0, $service->cumulativeAdjustmentsForInvoiceItem($itemB)['active']['effective_quantity']);
+        $this->assertSame(525.0, (float) $invoice->fresh()->final_total);
+        $this->assertSame(500.0, $invoice->fresh()->effectiveFinalTotal());
+        $this->assertSame(500.0, $invoice->fresh()->effectiveBalanceAmount());
     }
 
     public function test_16_missing_grade_b_approval_prevents_unsafe_finalization(): void

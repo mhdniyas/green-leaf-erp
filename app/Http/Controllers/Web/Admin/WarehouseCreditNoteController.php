@@ -402,21 +402,26 @@ class WarehouseCreditNoteController extends Controller
         $warehouseId = (int) $validated['warehouse_id'];
         $this->assertWarehouseScope($user, $warehouseId);
 
+        $productId = (int) $validated['product_id'];
+        $summary = $this->warehouseStockSummary(
+            $this->stockLedgerService->availableLoadoutStockBreakdownsForProducts([$productId], $warehouseId)[$productId] ?? [],
+        );
         $grade = ProductGrade::tryResolve((string) $validated['grade']);
         if (! $grade instanceof ProductGrade || $grade === ProductGrade::Damage) {
             return response()->json([
                 'available_qty' => 0.0,
                 'estimated_fifo_rate' => 0.0,
+                ...$summary,
             ]);
         }
 
-        $productId = (int) $validated['product_id'];
         $availableQty = round($this->stockLedgerService->availableStockForProduct($productId, $warehouseId, $grade), 3);
         $estimatedRate = $this->estimateFifoRate($productId, $warehouseId, $grade);
 
         return response()->json([
             'available_qty' => $availableQty,
             'estimated_fifo_rate' => $estimatedRate,
+            ...$summary,
         ]);
     }
 
@@ -451,9 +456,14 @@ class WarehouseCreditNoteController extends Controller
         $results = [];
         foreach ($pairs as $key => $pair) {
             $pId = $pair['product_id'];
+            $summary = $this->warehouseStockSummary($breakdowns[$pId] ?? []);
             $grade = ProductGrade::tryResolve($pair['grade']);
             if (! $grade instanceof ProductGrade || $grade === ProductGrade::Damage) {
-                $results[$key] = ['available_qty' => 0.0, 'estimated_fifo_rate' => 0.0];
+                $results[$key] = [
+                    'available_qty' => 0.0,
+                    'estimated_fifo_rate' => 0.0,
+                    ...$summary,
+                ];
 
                 continue;
             }
@@ -465,10 +475,28 @@ class WarehouseCreditNoteController extends Controller
             $results[$key] = [
                 'available_qty' => $availableQty,
                 'estimated_fifo_rate' => $estimatedRate,
+                ...$summary,
             ];
         }
 
         return response()->json(['items' => $results]);
+    }
+
+    /**
+     * @param  array<string, array{grade_stock: float, mixed_stock: float, available_stock: float}>  $breakdown
+     * @return array{warehouse_stock_total: float, grade_stock: array<string, float>}
+     */
+    private function warehouseStockSummary(array $breakdown): array
+    {
+        $gradeStock = [];
+        foreach (['A', 'B', 'C', 'U'] as $grade) {
+            $gradeStock[$grade] = round((float) ($breakdown[$grade]['grade_stock'] ?? 0.0), 3);
+        }
+
+        return [
+            'warehouse_stock_total' => round(array_sum($gradeStock), 3),
+            'grade_stock' => $gradeStock,
+        ];
     }
 
     private function estimateFifoRate(int $productId, int $warehouseId, ProductGrade $grade): float

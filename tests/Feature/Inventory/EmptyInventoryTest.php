@@ -74,9 +74,11 @@ class EmptyInventoryTest extends TestCase
         $this->assertSame(0.0, $stock->currentStockForProduct($pendingBatch->product_id, $sortedBatch->warehouse_id));
         $this->assertSame(25.0, $stock->currentStockForProduct($sortedBatch->product_id, $sortedBatch->warehouse_id));
 
-        $this->actingAs($admin)->post(route('admin.inventory-empty.store'), [
-            'confirmation' => 'EMPTY WAREHOUSE',
-        ])->assertRedirect();
+        foreach ([$pendingBatch->warehouse, $sortedBatch->warehouse] as $warehouse) {
+            $this->actingAs($admin)->post(route('inventory.stock.warehouses.empty', $warehouse), [
+                'business_date' => today()->toDateString(), 'confirmation_code' => today()->format('dmy'),
+            ])->assertRedirect()->assertSessionHasNoErrors();
+        }
 
         if (! $receiptPending) {
             $this->assertDatabaseHas('stock_movements', [
@@ -91,9 +93,11 @@ class EmptyInventoryTest extends TestCase
         $this->assertSame(50.0, (float) $pendingBatch->refresh()->total_kg);
         $movementCount = StockMovement::count();
 
-        $this->post(route('admin.inventory-empty.store'), [
-            'confirmation' => 'EMPTY WAREHOUSE',
-        ])->assertRedirect();
+        foreach ([$pendingBatch->warehouse, $sortedBatch->warehouse] as $warehouse) {
+            $this->actingAs($admin)->post(route('inventory.stock.warehouses.empty', $warehouse), [
+                'business_date' => today()->toDateString(), 'confirmation_code' => today()->format('dmy'),
+            ])->assertRedirect()->assertSessionHasNoErrors();
+        }
 
         $this->assertSame($movementCount, StockMovement::count());
         $this->assertTrue(app(StockMovementRepository::class)->currentStockByProductAndGrade()->isEmpty());
@@ -110,7 +114,7 @@ class EmptyInventoryTest extends TestCase
         $user->assignRole('admin');
         $this->post(route('admin.inventory-empty.store'), [
             'confirmation' => 'EMPTY',
-        ])->assertSessionHasErrors('confirmation');
+        ])->assertSessionHasErrors('inventory');
         $this->assertDatabaseCount('inventory_empty_processes', 0);
         $this->assertDatabaseCount('stock_movements', 0);
     }
@@ -188,18 +192,10 @@ class EmptyInventoryTest extends TestCase
 
         $response = $this->actingAs($admin)->postJson(route('admin.inventory-empty.step', $process->id));
 
-        $response->assertOk()
-            ->assertJson([
-                'status' => 'completed',
-                'total' => 1,
-                'processed' => 1,
-                'successful' => 1,
-                'failed' => 0,
-                'percent' => 100,
-                'is_active' => false,
-            ]);
+        $response->assertUnprocessable()->assertJsonValidationErrors('inventory');
+        $this->assertSame('pending', $process->fresh()->status);
+        $this->assertSame('pending', $process->items()->first()->status);
 
-        $this->assertSame('completed', $process->fresh()->status);
     }
 
     public function test_console_command_can_cancel_and_run_process(): void
@@ -249,9 +245,9 @@ class EmptyInventoryTest extends TestCase
             'confirmation' => 'EMPTY WAREHOUSE',
         ])->assertRedirect();
 
-        $process = InventoryEmptyProcess::latest()->first();
-        $this->assertSame(1, $process->total_records);
-        $this->assertTrue($process->items()->where('product_id', $positiveProduct->id)->exists());
-        $this->assertFalse($process->items()->where('product_id', $zeroProduct->id)->exists());
+        $this->assertDatabaseCount('inventory_empty_processes', 0);
+        $this->assertDatabaseCount('inventory_empty_process_items', 0);
+        $this->assertSame(10.0, (float) app(StockMovementRepository::class)->currentStockForProduct($positiveProduct->id, $sortedBatch->warehouse_id));
+
     }
 }

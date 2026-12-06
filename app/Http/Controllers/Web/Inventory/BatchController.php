@@ -10,7 +10,6 @@ use App\DTOs\Inventory\SortingData;
 use App\DTOs\Inventory\StockBatchData;
 use App\Enums\Inventory\BatchStatus;
 use App\Enums\Inventory\ProductGrade;
-use App\Enums\Inventory\StockMovementType;
 use App\Enums\Inventory\WastageReason;
 use App\Exceptions\Inventory\BatchAlreadySortedException;
 use App\Exceptions\Inventory\SortingQuantityMismatchException;
@@ -22,9 +21,11 @@ use App\Http\Requests\Web\Inventory\StoreStockBatchRequest;
 use App\Models\StockBatch;
 use App\Repositories\Inventory\ProductRepository;
 use App\Services\Inventory\InventorySortingSettingsService;
+use App\Services\Inventory\LegacyStockMutationGuard;
 use App\Services\Inventory\StockBatchService;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Validation\ValidationException;
 use Illuminate\View\View;
 
@@ -162,22 +163,9 @@ class BatchController extends Controller
         }
     }
 
-    public function destroy(StockBatch $batch): RedirectResponse
+    public function destroy(string $batch): RedirectResponse
     {
-        if ($batch->segregatedBatches()->exists()) {
-            return back()->with('error', 'Cannot delete batch with active segregated child batches. Reverse segregations first.');
-        }
-
-        if ($batch->stockMovements()->whereIn('type', [
-            StockMovementType::Out->value,
-            StockMovementType::Sale->value,
-        ])->exists()) {
-            return back()->with('error', 'Cannot delete batch with recorded stock dispatches.');
-        }
-
-        $this->service->delete($batch);
-
-        return redirect()->route('inventory.batches.index')
-            ->with('success', 'Batch deleted.');
+        Gate::authorize('inventory.stock.adjust');
+        LegacyStockMutationGuard::reject();
     }
 }

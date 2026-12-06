@@ -25,6 +25,7 @@ use App\Models\WarehouseCreditNoteItem;
 use App\Models\WarehouseCreditNoteItemMovement;
 use App\Models\WastageEntry;
 use App\Services\Purchasing\PurchaserReadCacheService;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -85,36 +86,11 @@ class StockLedgerService
             return [];
         }
 
-        $rows = StockMovement::query()
-            ->join('stock_batches', 'stock_batches.id', '=', 'stock_movements.batch_id')
-            ->whereIn('stock_movements.product_id', $productIds)
-            ->whereNull('stock_batches.deleted_at')
-            ->where('stock_batches.status', BatchStatus::Sorted->value)
-            ->where('stock_batches.warehouse_receive_pending', false)
-            ->when($warehouseId !== null, fn ($query) => $query->where('stock_batches.warehouse_id', $warehouseId))
-            ->selectRaw(
-                'stock_movements.product_id, '.
-                'SUM(CASE '.
-                'WHEN stock_movements.type IN (?, ?) THEN stock_movements.quantity '.
-                'WHEN stock_movements.type IN (?, ?, ?, ?) THEN -stock_movements.quantity '.
-                'ELSE 0 END) as available_quantity',
-                [
-                    StockMovementType::In->value,
-                    StockMovementType::SaleReversal->value,
-                    StockMovementType::Out->value,
-                    StockMovementType::Wastage->value,
-                    StockMovementType::Sale->value,
-                    StockMovementType::Adjustment->value,
-                ]
-            )
-            ->groupBy('stock_movements.product_id')
-            ->having('available_quantity', '>', 0)
-            ->toBase()
-            ->get();
-
+        $rows = $this->sortedLotsQuery($productIds, $warehouseId)->toBase()->get();
         $result = [];
         foreach ($rows as $row) {
-            $result[(int) $row->product_id] = (float) $row->available_quantity;
+            $productId = (int) $row->product_id;
+            $result[$productId] = round(($result[$productId] ?? 0.0) + (float) $row->available_quantity, 3);
         }
 
         return $result;
@@ -163,32 +139,7 @@ class StockLedgerService
             return [];
         }
 
-        // 1. Bulk query sorted lots stock by product and grade
-        $sortedRows = DB::table('stock_movements')
-            ->join('stock_batches', 'stock_batches.id', '=', 'stock_movements.batch_id')
-            ->whereIn('stock_movements.product_id', $cleanIds)
-            ->whereNull('stock_batches.deleted_at')
-            ->where('stock_batches.status', BatchStatus::Sorted->value)
-            ->where('stock_batches.warehouse_receive_pending', false)
-            ->when($warehouseId !== null, fn ($query) => $query->where('stock_batches.warehouse_id', $warehouseId))
-            ->selectRaw(
-                'stock_movements.product_id, stock_movements.grade, '.
-                'SUM(CASE '.
-                'WHEN stock_movements.type IN (?, ?) THEN stock_movements.quantity '.
-                'WHEN stock_movements.type IN (?, ?, ?, ?) THEN -stock_movements.quantity '.
-                'ELSE 0 END) as available_quantity',
-                [
-                    StockMovementType::In->value,
-                    StockMovementType::SaleReversal->value,
-                    StockMovementType::Out->value,
-                    StockMovementType::Wastage->value,
-                    StockMovementType::Sale->value,
-                    StockMovementType::Adjustment->value,
-                ]
-            )
-            ->groupBy('stock_movements.product_id', 'stock_movements.grade')
-            ->having('available_quantity', '>', 0)
-            ->get();
+        $sortedRows = $this->sortedLotsQuery($cleanIds, $warehouseId)->toBase()->get();
 
         $sortedStock = [];
         foreach ($sortedRows as $row) {
@@ -204,113 +155,51 @@ class StockLedgerService
             $sortedStock[$pId][$canonicalGrade] = ($sortedStock[$pId][$canonicalGrade] ?? 0.0) + (float) $row->available_quantity;
         }
 
-        // 2. Bulk query pending batches stock by product and grade using set-based SQL
-        $pendingBatches = DB::table('stock_batches')
+        $pendingBatches = StockBatch::query()
             ->whereIn('product_id', $cleanIds)
-            ->where('status', BatchStatus::Pending->value)
+            ->where('status', BatchStatus::Pending)
             ->where('warehouse_receive_pending', false)
-            ->whereNull('deleted_at')
             ->when($warehouseId !== null, fn ($query) => $query->where('warehouse_id', $warehouseId))
-            ->orderBy('id', 'asc')
-            ->select(['id', 'product_id', 'purchase_grade', 'total_kg', 'received_at'])
+            ->with(['stockMovements:id,batch_id,type,quantity', 'wastageEntries:id,batch_id,quantity'])
+            ->orderBy('id')
             ->get();
 
         $pendingStock = [];
         if ($pendingBatches->isNotEmpty()) {
-            $batchIds = $pendingBatches->pluck('id')->all();
-
-            $wastageMap = DB::table('wastage_entries')
-                ->whereIn('batch_id', $batchIds)
-                ->whereNull('deleted_at')
-                ->selectRaw('batch_id, SUM(quantity) as wasted')
-                ->groupBy('batch_id')
-                ->pluck('wasted', 'batch_id');
-
-            $inMap = DB::table('stock_movements')
-                ->whereIn('batch_id', $batchIds)
-                ->where('type', StockMovementType::In->value)
-                ->selectRaw('batch_id, SUM(quantity) as in_qty')
-                ->groupBy('batch_id')
-                ->pluck('in_qty', 'batch_id');
-
-            $writeOffMap = DB::table('stock_movements')
-                ->whereIn('batch_id', $batchIds)
-                ->whereIn('type', [
-                    StockMovementType::Out->value,
-                    StockMovementType::Sale->value,
-                    StockMovementType::Wastage->value,
-                    StockMovementType::Adjustment->value,
-                ])
-                ->selectRaw('batch_id, SUM(quantity) as write_offs')
-                ->groupBy('batch_id')
-                ->pluck('write_offs', 'batch_id');
-
-            $reversalMap = DB::table('stock_movements')
-                ->whereIn('batch_id', $batchIds)
-                ->where('type', StockMovementType::SaleReversal->value)
-                ->selectRaw('batch_id, SUM(quantity) as reversals')
-                ->groupBy('batch_id')
-                ->pluck('reversals', 'batch_id');
-
             $allocations = DB::table('shop_order_items')
                 ->join('shop_orders', 'shop_orders.id', '=', 'shop_order_items.shop_order_id')
                 ->whereIn('shop_order_items.product_id', $cleanIds)
                 ->where('shop_order_items.sorting_status', 'allocated')
                 ->where('shop_orders.state', 'approved')
                 ->whereNull('shop_order_items.deleted_at')
-                ->selectRaw('shop_order_items.product_id, DATE(shop_orders.business_date) as b_date, SUM(shop_order_items.approved_qty) as total_allocated')
+                ->selectRaw('shop_order_items.product_id, DATE(shop_orders.business_date) as business_date, SUM(shop_order_items.approved_qty) as quantity')
                 ->groupBy('shop_order_items.product_id', DB::raw('DATE(shop_orders.business_date)'))
-                ->get();
+                ->get()
+                ->keyBy(fn (object $row): string => $row->product_id.'|'.$row->business_date);
 
-            $allocationMap = [];
-            foreach ($allocations as $a) {
-                $allocationMap[(int) $a->product_id][(string) $a->b_date] = (float) $a->total_allocated;
+            // Allocation belongs to a batch once, before applying the requested warehouse scope.
+            $allocationBatches = StockBatch::query()
+                ->whereIn('product_id', $cleanIds)
+                ->where('warehouse_receive_pending', false)
+                ->withSum('wastageEntries', 'quantity')
+                ->orderBy('id')
+                ->get(['id', 'product_id', 'received_at', 'total_kg']);
+            $allocatedByBatch = [];
+            $remainingAllocations = $allocations->map(fn (object $row): float => (float) $row->quantity)->all();
+            foreach ($allocationBatches as $batch) {
+                $key = $batch->product_id.'|'.$batch->received_at->toDateString();
+                $remaining = $remainingAllocations[$key] ?? 0.0;
+                $allocated = min(max(0.0, (float) $batch->total_kg - (float) $batch->wastage_entries_sum_quantity), $remaining);
+                $allocatedByBatch[$batch->id] = $allocated;
+                $remainingAllocations[$key] = max(0.0, $remaining - $allocated);
             }
 
-            $batchesByProductAndDate = $pendingBatches->groupBy(function ($b): string {
-                $date = $b->received_at ? substr((string) $b->received_at, 0, 10) : '';
-
-                return $b->product_id.'|'.$date;
-            });
-
-            foreach ($batchesByProductAndDate as $key => $batchesGroup) {
-                [$pIdStr, $bDate] = explode('|', (string) $key);
-                $pId = (int) $pIdStr;
-                $remainingAllocated = (float) ($allocationMap[$pId][$bDate] ?? 0.0);
-
-                foreach ($batchesGroup as $batch) {
-                    $bId = (int) $batch->id;
-                    $hasInMovement = isset($inMap[$bId]) && (float) $inMap[$bId] > 0.0001;
-                    $wasted = $hasInMovement ? 0.0 : (float) ($wastageMap[$bId] ?? 0.0);
-                    $totalKg = $hasInMovement ? (float) $inMap[$bId] : (float) $batch->total_kg;
-
-                    $maxAllocatable = max(0.0, $totalKg - $wasted);
-                    $allocatedForThisBatch = 0.0;
-                    if ($remainingAllocated > 0.0) {
-                        $allocatedForThisBatch = min($maxAllocatable, $remainingAllocated);
-                        $remainingAllocated -= $allocatedForThisBatch;
-                    }
-
-                    $remainingQty = max(0.0, $totalKg - $wasted - $allocatedForThisBatch);
-
-                    $writeOffs = (float) ($writeOffMap[$bId] ?? 0.0);
-                    $reversals = (float) ($reversalMap[$bId] ?? 0.0);
-                    $netWriteOff = max(0.0, $writeOffs - $reversals);
-
-                    $availableOnBatch = round(max(0.0, $remainingQty - $netWriteOff), 3);
-
-                    if ($availableOnBatch > 0.0001) {
-                        $pGrade = (string) ($batch->purchase_grade ?? 'U');
-                        $canonicalGrade = match (strtoupper($pGrade)) {
-                            'U', 'MIXED', 'UNSORTED', '' => 'U',
-                            'A' => 'A',
-                            'B' => 'B',
-                            'C' => 'C',
-                            default => $pGrade,
-                        };
-                        $pendingStock[$pId][$canonicalGrade] = ($pendingStock[$pId][$canonicalGrade] ?? 0.0) + $availableOnBatch;
-                    }
-                }
+            foreach ($pendingBatches as $batch) {
+                $quantity = $this->pendingBatchBalance($batch, $batch->stockMovements, true, $allocatedByBatch[$batch->id] ?? 0.0);
+                $grade = strtoupper((string) ($batch->purchase_grade ?? 'U'));
+                $grade = in_array($grade, ['MIXED', 'UNSORTED', ''], true) ? 'U' : $grade;
+                $productId = (int) $batch->product_id;
+                $pendingStock[$productId][$grade] = ($pendingStock[$productId][$grade] ?? 0.0) + $quantity;
             }
         }
 
@@ -2262,7 +2151,8 @@ class StockLedgerService
         $grouped = [];
         foreach ($movements as $mov) {
             $batchId = (int) $mov->batch_id;
-            $gradeStr = $mov->grade instanceof ProductGrade ? $mov->grade->value : (string) $mov->grade;
+            $rawGrade = (string) $mov->getRawOriginal('grade');
+            $gradeStr = ProductGrade::tryResolve($rawGrade)?->value ?? $rawGrade;
             $key = "{$batchId}|{$gradeStr}";
 
             if (! isset($grouped[$key])) {
@@ -2319,7 +2209,7 @@ class StockLedgerService
     }
 
     /** @param Collection<int, StockMovement> $movements */
-    private function pendingBatchBalance(StockBatch $batch, Collection $movements, bool $subtractAllocations = true): float
+    private function pendingBatchBalance(StockBatch $batch, Collection $movements, bool $subtractAllocations = true, ?float $allocatedQuantity = null): float
     {
         $hasReceipt = false;
         $incoming = 0.0;
@@ -2343,10 +2233,13 @@ class StockLedgerService
 
         if (! $hasReceipt) {
             $incoming += (float) $batch->total_kg;
-            $wastage = max($wastage, (float) $batch->wastageEntries()->sum('quantity'));
+            $unpostedWastage = $batch->relationLoaded('wastageEntries')
+                ? (float) $batch->wastageEntries->sum('quantity')
+                : (float) $batch->wastageEntries()->sum('quantity');
+            $wastage = max($wastage, $unpostedWastage);
         }
 
-        $allocated = $subtractAllocations ? (float) $batch->allocated_qty : 0.0;
+        $allocated = $subtractAllocations ? ($allocatedQuantity ?? (float) $batch->allocated_qty) : 0.0;
 
         return round(max(0.0, $incoming - $outgoing - $wastage - $allocated), 3);
     }
@@ -2381,9 +2274,17 @@ class StockLedgerService
      */
     private function sortedLotsForProduct(int $productId, ?int $warehouseId = null, ?ProductGrade $grade = null): Collection
     {
+        return $this->sortedLotsQuery([$productId], $warehouseId, $grade)->toBase()->get();
+    }
+
+    /** @param list<int> $productIds */
+    private function sortedLotsQuery(array $productIds, ?int $warehouseId = null, ?ProductGrade $grade = null): Builder
+    {
+        $gradeExpression = "CASE WHEN UPPER(stock_movements.grade) IN ('U', 'MIXED', 'UNSORTED') THEN 'U' ELSE UPPER(stock_movements.grade) END";
+
         return StockMovement::query()
             ->join('stock_batches', 'stock_batches.id', '=', 'stock_movements.batch_id')
-            ->where('stock_movements.product_id', $productId)
+            ->whereIn('stock_movements.product_id', $productIds)
             ->whereNull('stock_batches.deleted_at')
             ->where('stock_batches.status', BatchStatus::Sorted->value)
             ->where('stock_batches.warehouse_receive_pending', false)
@@ -2396,7 +2297,7 @@ class StockLedgerService
                 }
             })
             ->selectRaw(
-                'stock_movements.batch_id, stock_movements.grade, '.
+                'stock_movements.product_id, stock_movements.batch_id, '.$gradeExpression.' AS grade, '.
                 'MAX(stock_movements.cost_per_unit) as cost_per_unit, '.
                 'stock_batches.warehouse_id, '.
                 'SUM(CASE '.
@@ -2412,13 +2313,12 @@ class StockLedgerService
                     StockMovementType::Adjustment->value,
                 ]
             )
-            ->groupBy('stock_movements.batch_id', 'stock_movements.grade', 'stock_batches.received_at', 'stock_batches.id', 'stock_batches.warehouse_id')
+            ->groupBy('stock_movements.product_id', 'stock_movements.batch_id', 'stock_batches.received_at', 'stock_batches.id', 'stock_batches.warehouse_id')
+            ->groupByRaw($gradeExpression)
             ->having('available_quantity', '>', 0)
             ->orderBy('stock_batches.received_at')
             ->orderBy('stock_batches.id')
-            ->orderBy('stock_movements.grade')
-            ->toBase()
-            ->get();
+            ->orderBy('grade');
     }
 
     /**
@@ -2560,6 +2460,7 @@ class StockLedgerService
                 if ($grade === ProductGrade::Unsorted) {
                     $query->where(function ($q) {
                         $q->whereIn('purchase_grade', ['U', 'MIXED', 'UNSORTED'])
+                            ->orWhere('purchase_grade', '')
                             ->orWhereNull('purchase_grade');
                     });
                 } else {
@@ -2629,6 +2530,7 @@ class StockLedgerService
                 if ($grade === ProductGrade::Unsorted) {
                     $query->where(function ($q) {
                         $q->whereIn('purchase_grade', ['U', 'MIXED', 'UNSORTED'])
+                            ->orWhere('purchase_grade', '')
                             ->orWhereNull('purchase_grade');
                     });
                 } else {
@@ -2679,6 +2581,7 @@ class StockLedgerService
                 if ($grade === ProductGrade::Unsorted) {
                     $query->where(function ($q) {
                         $q->whereIn('purchase_grade', ['U', 'MIXED', 'UNSORTED'])
+                            ->orWhere('purchase_grade', '')
                             ->orWhereNull('purchase_grade');
                     });
                 } else {
@@ -2893,13 +2796,19 @@ class StockLedgerService
 
                 $physicalConsumption = max(0.0, $directConsumption - $directReversals) + $netAutoForGrade;
             } else {
-                // For U: only if an order explicitly consumed Mixed directly (without a specific product_grade)
+                // Internal segregation is already counted in transfers, not physical consumption.
                 $physicalConsumption = (float) StockMovement::query()
                     ->where('product_id', $productId)
                     ->where('warehouse_id', $warehouseId)
                     ->where('grade', ProductGrade::Unsorted->value)
                     ->whereIn('type', [StockMovementType::Out->value, StockMovementType::Sale->value])
                     ->whereNull('shop_order_item_id')
+                    ->where(function ($query): void {
+                        $query->whereNull('notes')->orWhere(function ($direct): void {
+                            $direct->where('notes', 'not like', 'Partially segregated %')
+                                ->where('notes', 'not like', 'Regraded %');
+                        });
+                    })
                     ->when($fromDate !== null, fn ($q) => $q->whereDate('created_at', '>=', $fromDate))
                     ->when($toDate !== null, fn ($q) => $q->whereDate('created_at', '<=', $toDate))
                     ->sum('quantity');

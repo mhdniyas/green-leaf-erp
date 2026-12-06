@@ -290,20 +290,10 @@ class WarehouseReceiveFlowTest extends TestCase
                 ],
             ],
         ]);
+        $updateResponse->assertUnprocessable()->assertJsonValidationErrors('inventory');
+        $this->assertEquals(100.0, (float) $batch->fresh()->total_kg);
+        $this->assertEquals(100.0, (float) $grnItem->fresh()->received_qty);
 
-        $updateResponse->assertOk()
-            ->assertJsonPath('success', true);
-
-        // Batch total must now be 115.00 (adjusted by +15)
-        $batch->refresh();
-        $this->assertEquals(115.00, (float) $batch->total_kg);
-
-        // Audit activity logged
-        $this->assertDatabaseHas('activity_log', [
-            'subject_id' => $grnId,
-            'subject_type' => GoodsReceived::class,
-            'description' => 'goods_received.quantities_adjusted',
-        ]);
     }
 
     public function test_admin_cashbook_inventory_page_loads_successfully(): void

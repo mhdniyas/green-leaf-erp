@@ -101,7 +101,7 @@ class ReviewCollectionsSelectionTest extends TestCase
         $this->dailyLedgerService = app(DailyLedgerService::class);
     }
 
-    public function test_review_collections_section_renders_all_entries_with_canonical_paise_data(): void
+    public function test_overview_exposes_all_collection_amounts_and_receipt_eligibility(): void
     {
         $businessDate = '2026-08-11';
 
@@ -158,34 +158,33 @@ class ReviewCollectionsSelectionTest extends TestCase
             'entered_by' => $this->admin->id,
         ]);
 
-        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', [
+        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', [
             'shop' => $this->profile->slug,
             'date' => $businessDate,
         ]));
 
         $response->assertOk()
-            ->assertSee('Review Collections (5)')
-            ->assertSee('₹26,296.00')
-            ->assertSee('₹7,636.00')
-            ->assertSee('₹4,300.00')
-            ->assertSee('₹600.00')
-            ->assertSee('₹350.00')
-            ->assertSee('masterAcceptanceCheckbox')
-            ->assertSee(':value="'.$txPaytm['transaction']->id.'"', false)
-            ->assertSee(':value="'.$txCard['transaction']->id.'"', false)
-            ->assertSee(':value="'.$txCash['transaction']->id.'"', false)
-            ->assertSee(':value="'.$txCp['transaction']->id.'"', false)
-            ->assertSee(':value="'.$txSalary['transaction']->id.'"', false)
-            ->assertSee('x-model.number="selectedIds"', false)
-            ->assertSee('Destination account not configured');
+            ->assertViewIs('admin.cashbook.shops.overview')
+            ->assertSee('Operations')
+            ->assertSee('Payments &amp; Allocation', false)
+            ->assertSee(route('admin.cashbook.shop.history.payments', $this->profile->slug));
 
-        // Check canonical paise data injected into Alpine x-data
-        $content = $response->getContent();
-        $this->assertStringContainsString('2629600', $content);
-        $this->assertStringContainsString('763600', $content);
-        $this->assertStringContainsString('430000', $content);
-        $this->assertStringContainsString('60000', $content);
-        $this->assertStringContainsString('35000', $content);
+        $collections = collect($response->viewData('dailySettlement')['collections'])->keyBy('id');
+        $this->assertCount(5, $collections);
+        foreach ([[$txPaytm, 2629600], [$txCard, 763600], [$txCash, 430000], [$txCp, 60000], [$txSalary, 35000]] as [$entry, $amountPaise]) {
+            $collection = $collections[$entry['transaction']->id];
+            $this->assertSame($amountPaise / 100.0, $collection['amount']);
+            $this->assertSame($amountPaise, (int) round($collection['amount'] * 100));
+            $this->assertTrue($collection['can_accept']);
+            $this->assertFalse($collection['can_verify']);
+            $this->assertFalse($collection['is_received']);
+        }
+        $this->assertSame($this->bankAccount->id, $collections[$txPaytm['transaction']->id]['destination_account_id']);
+        $this->assertSame($this->bankAccount->id, $collections[$txCard['transaction']->id]['destination_account_id']);
+        $this->assertSame('Kotak Bank', $collections[$txPaytm['transaction']->id]['destination_account_name']);
+        $this->assertSame('Destination account not configured', $collections[$txCp['transaction']->id]['verification_block_reason']);
+        $this->assertSame('Destination account not configured', $collections[$txSalary['transaction']->id]['verification_block_reason']);
+        $this->assertSame(39182.0, $collections->sum('amount'));
     }
 
     public function test_batch_acceptance_submits_exact_selected_ids_and_updates_status(): void

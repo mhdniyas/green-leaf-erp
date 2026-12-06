@@ -11,6 +11,7 @@ use App\Models\AdvanceReceiveMatch;
 use App\Models\Category;
 use App\Models\DailyPriceApproval;
 use App\Models\GoodsReceived;
+use App\Models\GoodsReceivedItem;
 use App\Models\Product;
 use App\Models\Shop;
 use App\Models\ShopInvoice;
@@ -28,14 +29,18 @@ use App\Repositories\Inventory\StockMovementRepository;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Str;
+use Illuminate\Testing\TestResponse;
 use Spatie\Activitylog\Models\Activity;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
 use Spatie\Permission\PermissionRegistrar;
+use Symfony\Component\Process\Process;
+use Tests\Feature\Inventory\AssertsRetiredStockWrites;
 use Tests\TestCase;
 
 class AdminInventoryActionCenterTest extends TestCase
 {
+    use AssertsRetiredStockWrites;
     use RefreshDatabase;
 
     private User $adminUser;
@@ -256,54 +261,17 @@ class AdminInventoryActionCenterTest extends TestCase
             'notes' => 'Damaged sample',
         ]);
 
-        // 5. Query Warehouse A on target date
-        $resA = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'current_inventory',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $targetDate,
-        ]));
+        $this->comparisonReceipt($this->tomato, 99, 'warehouse_advance', $this->warehouseA, Carbon::parse($targetDate)->subDay()->toDateString());
+        $response = $this->comparisonReport($this->warehouseA, $targetDate);
+        $row = $response->viewData('rows')->sole();
+        $this->assertSame($this->tomato->id, $row['product_id']);
+        $this->assertSame(10.0, $row['advance_qty']);
+        $this->assertSame([$advGrnA->id], array_column($response->viewData('managerSummary')['advance_receives']['items'], 'id'));
+        $other = $this->comparisonReport($this->warehouseB, $targetDate);
+        $this->assertSame($this->onion->id, $other->viewData('rows')->sole()['product_id']);
+        $this->assertSame(20.0, $other->viewData('rows')->sole()['advance_qty']);
+        $this->assertSame([$advGrnB->id], array_column($other->viewData('managerSummary')['advance_receives']['items'], 'id'));
 
-        $resA->assertOk();
-        $resA->assertSee('Action Tomato');
-
-        // Test Tab: Stock Without Bill
-        $resWithoutBill = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'stock_without_bill',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $targetDate,
-        ]));
-        $resWithoutBill->assertOk();
-        $resWithoutBill->assertSee('GRN-ADV-ACT-A');
-        $resWithoutBill->assertDontSee('GRN-ADV-ACT-B');
-
-        // Test Tab: Shop Returns
-        $resReturns = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'shop_returns',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $targetDate,
-        ]));
-        $resReturns->assertOk();
-        $resReturns->assertSee('Central Retail Shop');
-        $resReturns->assertSee('ORD-ACT-001');
-
-        // Test Tab: Damage
-        $resDamage = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'damage',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $targetDate,
-        ]));
-        $resDamage->assertOk();
-        $resDamage->assertSee('Damaged sample');
-        $resDamage->assertSee('1.50');
-
-        // Test Tab: Physical Check
-        $resCheck = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'physical_check',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $targetDate,
-        ]));
-        $resCheck->assertOk();
-        $resCheck->assertSee('Action Tomato');
     }
 
     public function test_advance_intake_and_later_bill_matching_does_not_increase_current_inventory(): void
@@ -457,23 +425,24 @@ class AdminInventoryActionCenterTest extends TestCase
         $this->createMovement($batch, StockMovementType::In, 10.0, $date);
 
         $res = $this->actingAs($this->adminUser)->post(route('inventory.stock.adjustments.store', $this->tomato), [
-            'warehouse_id' => $this->warehouseA->id,
+            'warehouse_id' => $this->warehouseA->id, 'grade' => 'A',
             'system_qty' => 10.0,
             'counted_qty' => 8.5,
             'notes' => 'Physical stock count discrepancy',
             'business_date' => $date,
         ]);
 
+        $res->assertRedirect()->assertSessionHasNoErrors();
         $this->assertDatabaseHas('stock_adjustments', [
             'product_id' => $this->tomato->id,
-            'warehouse_id' => $this->warehouseA->id,
+            'warehouse_id' => $this->warehouseA->id, 'grade' => 'A',
             'system_qty' => 10.0,
             'counted_qty' => 8.5,
             'variance_qty' => -1.5,
         ]);
     }
 
-    public function test_multi_product_move_to_damage_processes_batch_in_single_transaction(): void
+    public function test_retired_batch_damage_rejects_and_preserves_existing_stock(): void
     {
         $date = today()->toDateString();
 
@@ -505,40 +474,7 @@ class AdminInventoryActionCenterTest extends TestCase
             ],
         ];
 
-        $response = $this->actingAs($this->adminUser)
-            ->post(route('admin.cashbook.inventory.move-to-damage'), $payload);
-
-        $response->assertRedirect(route('admin.cashbook.inventory', [
-            'tab' => 'damage',
-            'date' => $date,
-            'warehouse_id' => $this->warehouseA->id,
-        ]));
-        $response->assertSessionHas('success', '2 product(s) moved to damage successfully.');
-
-        $this->assertDatabaseHas('wastage_entries', [
-            'product_id' => $this->tomato->id,
-            'quantity' => 3.0,
-            'reason' => 'transit_damage',
-        ]);
-
-        $this->assertDatabaseHas('wastage_entries', [
-            'product_id' => $this->onion->id,
-            'quantity' => 4.5,
-            'reason' => 'rotten',
-        ]);
-
-        // Verify that the damage tab renders the 2 newly recorded damage entries
-        $viewRes = $this->actingAs($this->adminUser)
-            ->get(route('admin.cashbook.inventory', [
-                'tab' => 'damage',
-                'date' => $date,
-                'warehouse_id' => $this->warehouseA->id,
-            ]));
-
-        $viewRes->assertOk();
-        $viewRes->assertSee('Daily Damage');
-        $viewRes->assertSee('3.00');
-        $viewRes->assertSee('4.50');
+        $this->assertRetiredStockRequest(fn () => $this->actingAs($this->adminUser)->post(route('admin.cashbook.inventory.move-to-damage'), $payload));
     }
 
     public function test_case_a_current_20_advance_remaining_4(): void
@@ -575,16 +511,15 @@ class AdminInventoryActionCenterTest extends TestCase
         ]));
 
         $res->assertOk();
-        $items = collect($res->viewData('currentInventory')->items());
-        $row = $items->firstWhere('product_id', $this->tomato->id);
+        $row = $res->viewData('rows')->sole();
+        $this->assertSame($this->tomato->id, $row['product_id']);
+        $this->assertEqualsWithDelta(20, $row['stock_balance'], 0.001);
+        $this->assertSame(4.0, $row['advance_qty']);
+        $this->assertSame(4.0, $row['unmatched_adv_qty']);
+        $this->assertSame(0.0, $row['bill_qty']);
+        $this->assertSame(0.0, $row['matched_bill_qty']);
+        $this->assertSame('none', $row['action_type']);
 
-        $this->assertNotNull($row);
-        $this->assertEquals(20.0, $row['current_sellable']);
-        $this->assertEquals(16.0, $row['with_bill']);
-        $this->assertEquals(4.0, $row['without_bill']);
-        $this->assertEquals(4.0, $row['pending_vendor_bill']);
-        $this->assertEquals(0.0, $row['stock_deficit']);
-        $this->assertEquals($row['current_sellable'], $row['with_bill'] + $row['without_bill']);
     }
 
     public function test_case_b_current_10_advance_remaining_18(): void
@@ -621,16 +556,15 @@ class AdminInventoryActionCenterTest extends TestCase
         ]));
 
         $res->assertOk();
-        $items = collect($res->viewData('currentInventory')->items());
-        $row = $items->firstWhere('product_id', $this->tomato->id);
+        $row = $res->viewData('rows')->sole();
+        $this->assertSame($this->tomato->id, $row['product_id']);
+        $this->assertEqualsWithDelta(10, $row['stock_balance'], 0.001);
+        $this->assertSame(18.0, $row['advance_qty']);
+        $this->assertSame(18.0, $row['unmatched_adv_qty']);
+        $this->assertSame(0.0, $row['bill_qty']);
+        $this->assertSame(0.0, $row['matched_bill_qty']);
+        $this->assertSame('none', $row['action_type']);
 
-        $this->assertNotNull($row);
-        $this->assertEquals(10.0, $row['current_sellable']);
-        $this->assertEquals(0.0, $row['with_bill']);
-        $this->assertEquals(10.0, $row['without_bill']);
-        $this->assertEquals(18.0, $row['pending_vendor_bill']);
-        $this->assertEquals(0.0, $row['stock_deficit']);
-        $this->assertEquals($row['current_sellable'], $row['with_bill'] + $row['without_bill']);
     }
 
     public function test_case_c_current_negative_advance_remaining_18(): void
@@ -668,20 +602,15 @@ class AdminInventoryActionCenterTest extends TestCase
         ]));
 
         $res->assertOk();
-        $items = collect($res->viewData('currentInventory')->items());
-        $row = $items->firstWhere('product_id', $this->tomato->id);
+        $row = $res->viewData('rows')->sole();
+        $this->assertSame($this->tomato->id, $row['product_id']);
+        $this->assertEqualsWithDelta(-30.46, $row['stock_balance'], 0.001);
+        $this->assertSame(18.0, $row['advance_qty']);
+        $this->assertSame(18.0, $row['unmatched_adv_qty']);
+        $this->assertSame(0.0, $row['bill_qty']);
+        $this->assertSame(0.0, $row['matched_bill_qty']);
+        $this->assertSame('none', $row['action_type']);
 
-        $this->assertNotNull($row);
-        $this->assertEquals(-30.46, $row['ledger_balance']);
-        $this->assertEquals(0.0, $row['current_sellable']);
-        $this->assertEquals(0.0, $row['with_bill']);
-        $this->assertEquals(0.0, $row['without_bill']);
-        $this->assertEquals(18.0, $row['pending_vendor_bill']);
-        $this->assertEquals(30.46, $row['stock_deficit']);
-        $this->assertEquals($row['current_sellable'], $row['with_bill'] + $row['without_bill']);
-
-        // Check that view renders deficit warning and does not show negative current sellable
-        $res->assertSee('30.46 kg');
     }
 
     public function test_case_d_current_12_advance_remaining_0(): void
@@ -699,51 +628,26 @@ class AdminInventoryActionCenterTest extends TestCase
         ]));
 
         $res->assertOk();
-        $items = collect($res->viewData('currentInventory')->items());
-        $row = $items->firstWhere('product_id', $this->tomato->id);
+        $this->assertCount(0, $res->viewData('rows'));
+        $this->assertSame(0, $res->viewData('managerSummary')['advance_receives']['count']);
+        $this->assertSame(12.0, app(StockMovementRepository::class)->currentStockForProduct($this->tomato->id, $this->warehouseA->id));
 
-        $this->assertNotNull($row);
-        $this->assertEquals(12.0, $row['current_sellable']);
-        $this->assertEquals(12.0, $row['with_bill']);
-        $this->assertEquals(0.0, $row['without_bill']);
-        $this->assertEquals(0.0, $row['pending_vendor_bill']);
-        $this->assertEquals(0.0, $row['stock_deficit']);
-        $this->assertEquals($row['current_sellable'], $row['with_bill'] + $row['without_bill']);
     }
 
-    public function test_invariant_with_bill_plus_without_bill_equals_current_sellable_for_all_rows(): void
+    public function test_comparison_quantities_partition_into_matched_and_unmatched_receipts(): void
     {
-        $date = today()->toDateString();
-
-        // Multiple products with varying balances (positive, zero, negative, unbilled)
-        $batch1 = $this->createBatch($this->tomato, $this->warehouseA, 25.0, $date);
-        $this->createMovement($batch1, StockMovementType::In, 25.0, $date);
-
-        $batch2 = $this->createBatch($this->onion, $this->warehouseA, 5.0, $date);
-        $this->createMovement($batch2, StockMovementType::In, 5.0, $date);
-        $this->createMovement($batch2, StockMovementType::Out, 15.0, $date); // negative balance -10
-
-        $res = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'current_inventory',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $date,
-        ]));
-
-        $res->assertOk();
-        $items = collect($res->viewData('currentInventory')->items());
-
-        foreach ($items as $item) {
-            $this->assertGreaterThanOrEqual(0.0, $item['current_sellable']);
-            $this->assertGreaterThanOrEqual(0.0, $item['with_bill']);
-            $this->assertGreaterThanOrEqual(0.0, $item['without_bill']);
-            $this->assertGreaterThanOrEqual(0.0, $item['pending_vendor_bill']);
-            $this->assertGreaterThanOrEqual(0.0, $item['stock_deficit']);
-            $this->assertEquals(
-                $item['current_sellable'],
-                round($item['with_bill'] + $item['without_bill'], 3),
-                "Invariant violated for product {$item['name']}"
-            );
+        $this->comparisonReceipt($this->tomato, 25);
+        $this->comparisonReceipt($this->tomato, 20, 'normal_purchase');
+        $this->comparisonReceipt($this->onion, 5);
+        $response = $this->comparisonReport();
+        $this->assertCount(2, $response->viewData('rows'));
+        foreach ($response->viewData('rows') as $row) {
+            $this->assertEqualsWithDelta($row['advance_qty'], $row['matched_bill_qty'] + $row['unmatched_adv_qty'], 0.001);
+            $this->assertEqualsWithDelta($row['bill_qty'], $row['matched_bill_qty'] + $row['unmatched_bill_qty'], 0.001);
+            $this->assertSame('kg', $row['unit']);
         }
+        $this->assertSame(30.0, $response->viewData('summary')['total_advance_qty']);
+        $this->assertSame(20.0, $response->viewData('summary')['total_unmatched_bill_qty']);
     }
 
     public function test_phase2_test1_available_10_damage_3_succeeds_and_reduces_stock_to_7(): void
@@ -752,22 +656,15 @@ class AdminInventoryActionCenterTest extends TestCase
         $batch = $this->createBatch($this->tomato, $this->warehouseA, 10.0, $date);
         $this->createMovement($batch, StockMovementType::In, 10.0, $date);
 
-        $response = $this->actingAs($this->adminUser)->post(route('admin.cashbook.inventory.move-to-damage'), [
+        $this->assertRetiredStockRequest(fn () => $this->actingAs($this->adminUser)->post(route('admin.cashbook.inventory.move-to-damage'), [
             'warehouse_id' => $this->warehouseA->id,
             'wastage_date' => $date,
             'common_reason' => 'transit_damage',
             'items' => [
                 ['product_id' => $this->tomato->id, 'quantity' => 3.0, 'grade' => 'U'],
             ],
-        ]);
+        ]));
 
-        $response->assertRedirect();
-        $response->assertSessionHas('success');
-
-        $stockRepo = app(StockMovementRepository::class);
-        $currentStock = (float) $stockRepo->currentStockByProductAndGrade($date, $this->warehouseA->id)->where('product_id', $this->tomato->id)->sum('current_stock');
-        $this->assertEquals(7.0, $currentStock);
-        $this->assertDatabaseHas('wastage_entries', ['product_id' => $this->tomato->id, 'quantity' => 3.0]);
     }
 
     public function test_phase2_test2_available_10_damage_10_succeeds_and_reduces_stock_to_0(): void
@@ -776,21 +673,15 @@ class AdminInventoryActionCenterTest extends TestCase
         $batch = $this->createBatch($this->tomato, $this->warehouseA, 10.0, $date);
         $this->createMovement($batch, StockMovementType::In, 10.0, $date);
 
-        $response = $this->actingAs($this->adminUser)->post(route('admin.cashbook.inventory.move-to-damage'), [
+        $this->assertRetiredStockRequest(fn () => $this->actingAs($this->adminUser)->post(route('admin.cashbook.inventory.move-to-damage'), [
             'warehouse_id' => $this->warehouseA->id,
             'wastage_date' => $date,
             'common_reason' => 'transit_damage',
             'items' => [
                 ['product_id' => $this->tomato->id, 'quantity' => 10.0, 'grade' => 'U'],
             ],
-        ]);
+        ]));
 
-        $response->assertRedirect();
-        $response->assertSessionHas('success');
-
-        $stockRepo = app(StockMovementRepository::class);
-        $currentStock = (float) $stockRepo->currentStockByProductAndGrade($date, $this->warehouseA->id)->where('product_id', $this->tomato->id)->sum('current_stock');
-        $this->assertEquals(0.0, $currentStock);
     }
 
     public function test_phase2_test3_available_10_damage_11_is_rejected_and_stock_remains_10(): void
@@ -799,40 +690,30 @@ class AdminInventoryActionCenterTest extends TestCase
         $batch = $this->createBatch($this->tomato, $this->warehouseA, 10.0, $date);
         $this->createMovement($batch, StockMovementType::In, 10.0, $date);
 
-        $response = $this->actingAs($this->adminUser)->post(route('admin.cashbook.inventory.move-to-damage'), [
+        $this->assertRetiredStockRequest(fn () => $this->actingAs($this->adminUser)->post(route('admin.cashbook.inventory.move-to-damage'), [
             'warehouse_id' => $this->warehouseA->id,
             'wastage_date' => $date,
             'common_reason' => 'transit_damage',
             'items' => [
                 ['product_id' => $this->tomato->id, 'quantity' => 11.0, 'grade' => 'U'],
             ],
-        ]);
+        ]));
 
-        $response->assertRedirect();
-        $response->assertSessionHasErrors('items');
-
-        $stockRepo = app(StockMovementRepository::class);
-        $currentStock = (float) $stockRepo->currentStockByProductAndGrade($date, $this->warehouseA->id)->where('product_id', $this->tomato->id)->sum('current_stock');
-        $this->assertEquals(10.0, $currentStock);
-        $this->assertDatabaseMissing('wastage_entries', ['product_id' => $this->tomato->id, 'quantity' => 11.0]);
     }
 
     public function test_phase2_test4_current_0_damage_is_rejected(): void
     {
         $date = today()->toDateString();
 
-        $response = $this->actingAs($this->adminUser)->post(route('admin.cashbook.inventory.move-to-damage'), [
+        $this->assertRetiredStockRequest(fn () => $this->actingAs($this->adminUser)->post(route('admin.cashbook.inventory.move-to-damage'), [
             'warehouse_id' => $this->warehouseA->id,
             'wastage_date' => $date,
             'common_reason' => 'transit_damage',
             'items' => [
                 ['product_id' => $this->tomato->id, 'quantity' => 1.0, 'grade' => 'U'],
             ],
-        ]);
+        ]));
 
-        $response->assertRedirect();
-        $response->assertSessionHasErrors('items');
-        $this->assertDatabaseMissing('wastage_entries', ['product_id' => $this->tomato->id]);
     }
 
     public function test_phase2_test5_negative_ledger_damage_is_rejected(): void
@@ -842,18 +723,15 @@ class AdminInventoryActionCenterTest extends TestCase
         $this->createMovement($batch, StockMovementType::In, 10.0, $date);
         $this->createMovement($batch, StockMovementType::Out, 15.0, $date); // ledger = -5
 
-        $response = $this->actingAs($this->adminUser)->post(route('admin.cashbook.inventory.move-to-damage'), [
+        $this->assertRetiredStockRequest(fn () => $this->actingAs($this->adminUser)->post(route('admin.cashbook.inventory.move-to-damage'), [
             'warehouse_id' => $this->warehouseA->id,
             'wastage_date' => $date,
             'common_reason' => 'transit_damage',
             'items' => [
                 ['product_id' => $this->tomato->id, 'quantity' => 1.0, 'grade' => 'U'],
             ],
-        ]);
+        ]));
 
-        $response->assertRedirect();
-        $response->assertSessionHasErrors('items');
-        $this->assertDatabaseMissing('wastage_entries', ['product_id' => $this->tomato->id]);
     }
 
     public function test_phase2_test6_batch_atomicity_rejects_all_when_one_item_exceeds_stock(): void
@@ -866,7 +744,7 @@ class AdminInventoryActionCenterTest extends TestCase
         $batchOnion = $this->createBatch($this->onion, $this->warehouseA, 5.0, $date);
         $this->createMovement($batchOnion, StockMovementType::In, 5.0, $date);
 
-        $response = $this->actingAs($this->adminUser)->post(route('admin.cashbook.inventory.move-to-damage'), [
+        $this->assertRetiredStockRequest(fn () => $this->actingAs($this->adminUser)->post(route('admin.cashbook.inventory.move-to-damage'), [
             'warehouse_id' => $this->warehouseA->id,
             'wastage_date' => $date,
             'common_reason' => 'transit_damage',
@@ -874,20 +752,8 @@ class AdminInventoryActionCenterTest extends TestCase
                 ['product_id' => $this->tomato->id, 'quantity' => 2.0, 'grade' => 'U'],
                 ['product_id' => $this->onion->id, 'quantity' => 6.0, 'grade' => 'U'], // Exceeds 5.0
             ],
-        ]);
+        ]));
 
-        $response->assertRedirect();
-        $response->assertSessionHasErrors('items');
-
-        // Verify neither Tomato nor Onion was modified
-        $stockRepo = app(StockMovementRepository::class);
-        $tomatoStock = (float) $stockRepo->currentStockByProductAndGrade($date, $this->warehouseA->id)->where('product_id', $this->tomato->id)->sum('current_stock');
-        $onionStock = (float) $stockRepo->currentStockByProductAndGrade($date, $this->warehouseA->id)->where('product_id', $this->onion->id)->sum('current_stock');
-
-        $this->assertEquals(10.0, $tomatoStock);
-        $this->assertEquals(5.0, $onionStock);
-        $this->assertDatabaseMissing('wastage_entries', ['product_id' => $this->tomato->id]);
-        $this->assertDatabaseMissing('wastage_entries', ['product_id' => $this->onion->id]);
     }
 
     public function test_phase2_test7_classification_invariant_remains_valid_after_damage(): void
@@ -918,30 +784,15 @@ class AdminInventoryActionCenterTest extends TestCase
         ]);
 
         // Move 3 kg to damage
-        $response = $this->actingAs($this->adminUser)->post(route('admin.cashbook.inventory.move-to-damage'), [
+        $this->assertRetiredStockRequest(fn () => $this->actingAs($this->adminUser)->post(route('admin.cashbook.inventory.move-to-damage'), [
             'warehouse_id' => $this->warehouseA->id,
             'wastage_date' => $date,
             'common_reason' => 'transit_damage',
             'items' => [
                 ['product_id' => $this->tomato->id, 'quantity' => 3.0, 'grade' => 'U'],
             ],
-        ]);
-        $response->assertRedirect();
-
-        // Query Current Inventory after damage
-        $res = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'current_inventory',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $date,
         ]));
-        $res->assertOk();
-        $row = collect($res->viewData('currentInventory')->items())->firstWhere('product_id', $this->tomato->id);
 
-        $this->assertEquals(7.0, $row['current_sellable']);
-        $this->assertEquals(4.0, $row['without_bill']);
-        $this->assertEquals(3.0, $row['with_bill']);
-        $this->assertEquals(4.0, $row['pending_vendor_bill']);
-        $this->assertEquals(7.0, $row['with_bill'] + $row['without_bill']);
     }
 
     public function test_phase2_test8_advance_paperwork_unaffected_by_damage(): void
@@ -971,27 +822,15 @@ class AdminInventoryActionCenterTest extends TestCase
         ]);
 
         // Move 2 kg to damage
-        $response = $this->actingAs($this->adminUser)->post(route('admin.cashbook.inventory.move-to-damage'), [
+        $this->assertRetiredStockRequest(fn () => $this->actingAs($this->adminUser)->post(route('admin.cashbook.inventory.move-to-damage'), [
             'warehouse_id' => $this->warehouseA->id,
             'wastage_date' => $date,
             'common_reason' => 'transit_damage',
             'items' => [
                 ['product_id' => $this->tomato->id, 'quantity' => 2.0, 'grade' => 'U'],
             ],
-        ]);
-        $response->assertRedirect();
-
-        $res = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'current_inventory',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $date,
         ]));
-        $row = collect($res->viewData('currentInventory')->items())->firstWhere('product_id', $this->tomato->id);
 
-        $this->assertEquals(1.0, $row['current_sellable']);
-        $this->assertEquals(1.0, $row['without_bill']);
-        $this->assertEquals(0.0, $row['with_bill']);
-        $this->assertEquals(8.0, $row['pending_vendor_bill']); // Paperwork remains 8.0
     }
 
     public function test_phase2_test9_consecutive_requests_cannot_damage_more_than_available_stock(): void
@@ -1001,32 +840,15 @@ class AdminInventoryActionCenterTest extends TestCase
         $this->createMovement($batch, StockMovementType::In, 10.0, $date);
 
         // First attempt: damage 8 kg -> succeeds (leaving 2 kg)
-        $res1 = $this->actingAs($this->adminUser)->post(route('admin.cashbook.inventory.move-to-damage'), [
+        $this->assertRetiredStockRequest(fn () => $this->actingAs($this->adminUser)->post(route('admin.cashbook.inventory.move-to-damage'), [
             'warehouse_id' => $this->warehouseA->id,
             'wastage_date' => $date,
             'common_reason' => 'transit_damage',
             'items' => [
                 ['product_id' => $this->tomato->id, 'quantity' => 8.0, 'grade' => 'U'],
             ],
-        ]);
-        $res1->assertRedirect();
-        $res1->assertSessionHas('success');
+        ]));
 
-        // Second attempt: damage 3 kg -> fails because only 2 kg remains
-        $res2 = $this->actingAs($this->adminUser)->post(route('admin.cashbook.inventory.move-to-damage'), [
-            'warehouse_id' => $this->warehouseA->id,
-            'wastage_date' => $date,
-            'common_reason' => 'transit_damage',
-            'items' => [
-                ['product_id' => $this->tomato->id, 'quantity' => 3.0, 'grade' => 'U'],
-            ],
-        ]);
-        $res2->assertRedirect();
-        $res2->assertSessionHasErrors('items');
-
-        $stockRepo = app(StockMovementRepository::class);
-        $currentStock = (float) $stockRepo->currentStockByProductAndGrade($date, $this->warehouseA->id)->where('product_id', $this->tomato->id)->sum('current_stock');
-        $this->assertEquals(2.0, $currentStock);
     }
 
     // =========================================================================
@@ -1427,7 +1249,7 @@ class AdminInventoryActionCenterTest extends TestCase
         $this->assertEquals('bill_available', $invalidAdv->fresh()->bill_status);
     }
 
-    public function test_phase3_test10_stock_without_bill_ui_renders_advance_grn_grouping_and_modal(): void
+    public function test_manager_summary_groups_advance_documents_with_product_totals(): void
     {
         $date = today()->toDateString();
         $adv = GoodsReceived::create([
@@ -1464,433 +1286,203 @@ class AdminInventoryActionCenterTest extends TestCase
         $response->assertSee('ADV-UI-1042');
         $response->assertSee('Action Tomato');
         $response->assertSee('Action Onion');
-        $response->assertSee('Clear Selected Advances');
-        $response->assertSee('Admin Manual Advance Clear');
-        $response->assertSee('Reason for Manual Clear');
+        $this->assertSame(2, $response->viewData('managerSummary')['advance_receives']['products_count']);
+        $this->assertSame(['kg' => 15.0], $response->viewData('managerSummary')['advance_receives']['unit_totals']);
     }
 
-    public function test_phase4_test1_product_asc_and_desc_sort_works(): void
+    public function test_client_product_name_sort_supports_both_directions(): void
     {
-        $date = today()->toDateString();
-        $cat = Category::create(['name' => 'General Veg', 'is_active' => true]);
-        $prodA = Product::factory()->create(['name' => 'AAA Product', 'sku' => 'AAA-1', 'category_id' => $cat->id, 'is_active' => true]);
-        $prodZ = Product::factory()->create(['name' => 'ZZZ Product', 'sku' => 'ZZZ-1', 'category_id' => $cat->id, 'is_active' => true]);
-
-        // Test ASC
-        $resAsc = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'current_inventory',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $date,
-            'sort' => 'product',
-            'direction' => 'asc',
-        ]));
-        $resAsc->assertOk();
-        $invAsc = $resAsc->viewData('currentInventory');
-        $namesAsc = collect($invAsc->items())->pluck('name')->all();
-        $this->assertEquals('AAA Product', $namesAsc[0]);
-        $this->assertEquals('ZZZ Product', end($namesAsc));
-
-        // Test DESC
-        $resDesc = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'current_inventory',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $date,
-            'sort' => 'product',
-            'direction' => 'desc',
-        ]));
-        $resDesc->assertOk();
-        $invDesc = $resDesc->viewData('currentInventory');
-        $namesDesc = collect($invDesc->items())->pluck('name')->all();
-        $this->assertEquals('ZZZ Product', $namesDesc[0]);
-        $this->assertEquals('AAA Product', end($namesDesc));
+        $this->comparisonReceipt($this->tomato, 10);
+        $this->comparisonReceipt($this->onion, 20);
+        $response = $this->comparisonReport();
+        $asc = $this->comparisonClient($response, ['sortColumn' => 'product_name', 'sortDirection' => 'asc']);
+        $desc = $this->comparisonClient($response, ['sortColumn' => 'product_name', 'sortDirection' => 'desc']);
+        $this->assertSame(['Action Onion', 'Action Tomato'], array_column($asc['rows'], 'product_name'));
+        $this->assertSame(['Action Tomato', 'Action Onion'], array_column($desc['rows'], 'product_name'));
     }
 
-    public function test_phase4_test2_category_sort_works(): void
+    public function test_client_default_product_code_sort_is_numeric_and_category_independent(): void
     {
-        $date = today()->toDateString();
-        $catA = Category::create(['name' => 'Apple Category', 'is_active' => true]);
-        $catZ = Category::create(['name' => 'Zebra Category', 'is_active' => true]);
-        $prod1 = Product::factory()->create(['name' => 'P1', 'sku' => 'P1', 'category_id' => $catA->id, 'is_active' => true]);
-        $prod2 = Product::factory()->create(['name' => 'P2', 'sku' => 'P2', 'category_id' => $catZ->id, 'is_active' => true]);
-
-        $res = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'current_inventory',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $date,
-            'sort' => 'category',
-            'direction' => 'asc',
-        ]));
-        $res->assertOk();
-        $inv = $res->viewData('currentInventory');
-        $firstItem = $inv->items()[0];
-        $this->assertEquals('Apple Category', $firstItem['category']);
+        $this->tomato->update(['sku' => '10']);
+        $this->onion->update(['sku' => '2', 'category_id' => Category::factory()->create()->id]);
+        $this->comparisonReceipt($this->tomato, 10);
+        $this->comparisonReceipt($this->onion, 20);
+        $state = $this->comparisonClient($this->comparisonReport());
+        $this->assertSame([$this->onion->id, $this->tomato->id], array_column($state['rows'], 'product_id'));
+        $this->assertSame(['2', '10'], array_column($state['rows'], 'product_code'));
     }
 
-    public function test_phase4_test3_current_sellable_desc_globally_correct_across_pagination(): void
+    public function test_client_stock_sort_applies_before_pagination(): void
     {
-        $date = today()->toDateString();
-        // Create 35 products so pagination kicks in (perPage = 30)
-        $cat = Category::create(['name' => 'Bulk Category', 'is_active' => true]);
-        $prods = [];
         for ($i = 1; $i <= 35; $i++) {
-            $prods[] = Product::create([
-                'name' => sprintf('Prod %02d', $i),
-                'sku' => sprintf('SKU-%02d', $i),
-                'category_id' => $cat->id,
+            $product = Product::query()->create([
+                'name' => 'Pagination stock '.$i,
+                'category_id' => $this->tomato->category_id,
                 'unit' => 'kg',
-                'base_price' => 10.0,
-                'vendor_price' => 10.0,
+                'default_warehouse_id' => $this->warehouseA->id,
+                'sku' => 'PG-'.$i,
                 'is_active' => true,
             ]);
+            $this->comparisonReceipt($product, $i);
+            $batch = $this->createBatch($product, $this->warehouseA, $i, today()->toDateString());
+            $this->createMovement($batch, StockMovementType::In, $i, today()->toDateString());
         }
-
-        // Give Prod 35 highest sellable stock (1000 kg), Prod 34 second (500 kg), Prod 01 low (1 kg)
-        $batchHigh = $this->createBatch($prods[34], $this->warehouseA, 1000.0, $date);
-        $this->createMovement($batchHigh, StockMovementType::In, 1000.0, $date);
-
-        $batchMid = $this->createBatch($prods[33], $this->warehouseA, 500.0, $date);
-        $this->createMovement($batchMid, StockMovementType::In, 500.0, $date);
-
-        $resPage1 = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'current_inventory',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $date,
-            'sort' => 'current_sellable',
-            'direction' => 'desc',
-            'page' => 1,
-        ]));
-        $resPage1->assertOk();
-        $itemsPage1 = $resPage1->viewData('currentInventory')->items();
-        $this->assertEquals($prods[34]->name, $itemsPage1[0]['name']);
-        $this->assertEquals(1000.0, (float) $itemsPage1[0]['current_sellable']);
-        $this->assertEquals($prods[33]->name, $itemsPage1[1]['name']);
-        $this->assertEquals(500.0, (float) $itemsPage1[1]['current_sellable']);
-
-        // Page 2 should contain lowest stock items
-        $resPage2 = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'current_inventory',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $date,
-            'sort' => 'current_sellable',
-            'direction' => 'desc',
-            'page' => 2,
-        ]));
-        $resPage2->assertOk();
-        $itemsPage2 = $resPage2->viewData('currentInventory')->items();
-        $this->assertLessThanOrEqual(500.0, (float) $itemsPage2[0]['current_sellable']);
+        $response = $this->comparisonReport();
+        $first = $this->comparisonClient($response, ['sortColumn' => 'stock_balance', 'sortDirection' => 'desc', 'perPage' => 25]);
+        $second = $this->comparisonClient($response, ['sortColumn' => 'stock_balance', 'sortDirection' => 'desc', 'perPage' => 25, 'currentPage' => 2]);
+        $this->assertCount(35, $first['rows']);
+        $this->assertCount(25, $first['page']);
+        $this->assertCount(10, $second['page']);
+        $this->assertSame(35, $first['page'][0]['stock_balance']);
+        $this->assertSame(10, $second['page'][0]['stock_balance']);
+        $this->assertSame(2, $first['pages']);
     }
 
-    public function test_phase4_test4_with_bill_sorting(): void
+    public function test_client_bill_quantity_sort_uses_purchase_receipts(): void
     {
-        $date = today()->toDateString();
-        // Product 1: 50 kg Direct Billed In
-        $batch1 = $this->createBatch($this->tomato, $this->warehouseA, 50.0, $date);
-        $this->createMovement($batch1, StockMovementType::In, 50.0, $date);
-
-        // Product 2: 10 kg Advance In (Without Bill)
-        $advGrn = GoodsReceived::create([
-            'public_uuid' => (string) Str::uuid(),
-            'purchase_order_id' => null,
-            'grn_number' => 'GRN-ADV-SORT-WB',
-            'status' => 'approved',
-            'bill_status' => 'bill_pending',
-            'receipt_type' => 'warehouse_advance',
-            'warehouse_id' => $this->warehouseA->id,
-            'received_by' => $this->adminUser->id,
-            'received_at' => $date,
-        ]);
-        $advGrn->items()->create([
-            'product_id' => $this->onion->id,
-            'received_qty' => 10.0,
-            'received_unit' => 'kg',
-            'variance' => 0,
-        ]);
-        $batch2 = $this->createBatch($this->onion, $this->warehouseA, 10.0, $date, $advGrn);
-        $this->createMovement($batch2, StockMovementType::In, 10.0, $date);
-
-        $res = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'current_inventory',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $date,
-            'sort' => 'with_bill',
-            'direction' => 'desc',
-        ]));
-        $res->assertOk();
-        $items = $res->viewData('currentInventory')->items();
-        $this->assertEquals($this->tomato->name, $items[0]['name']);
-        $this->assertEquals(50.0, (float) $items[0]['with_bill']);
+        $this->comparisonReceipt($this->tomato, 50, 'normal_purchase');
+        $this->comparisonReceipt($this->onion, 10);
+        $state = $this->comparisonClient($this->comparisonReport(), ['sortColumn' => 'bill_qty', 'sortDirection' => 'desc']);
+        $this->assertSame($this->tomato->id, $state['rows'][0]['product_id']);
+        $this->assertSame(50, $state['rows'][0]['bill_qty']);
+        $this->assertSame(0, $state['rows'][1]['bill_qty']);
     }
 
-    public function test_phase4_test5_without_bill_sorting(): void
+    public function test_client_advance_quantity_sort_uses_warehouse_receipts(): void
     {
-        $date = today()->toDateString();
-        // Tomato: 50 kg Direct (With Bill = 50, Without Bill = 0)
-        $batch1 = $this->createBatch($this->tomato, $this->warehouseA, 50.0, $date);
-        $this->createMovement($batch1, StockMovementType::In, 50.0, $date);
-
-        // Onion: 30 kg Advance (Without Bill = 30)
-        $advGrn = GoodsReceived::create([
-            'public_uuid' => (string) Str::uuid(),
-            'purchase_order_id' => null,
-            'grn_number' => 'GRN-ADV-SORT-WOB',
-            'status' => 'approved',
-            'bill_status' => 'bill_pending',
-            'receipt_type' => 'warehouse_advance',
-            'warehouse_id' => $this->warehouseA->id,
-            'received_by' => $this->adminUser->id,
-            'received_at' => $date,
-        ]);
-        $advGrn->items()->create([
-            'product_id' => $this->onion->id,
-            'received_qty' => 30.0,
-            'received_unit' => 'kg',
-            'variance' => 0,
-        ]);
-        $batch2 = $this->createBatch($this->onion, $this->warehouseA, 30.0, $date, $advGrn);
-        $this->createMovement($batch2, StockMovementType::In, 30.0, $date);
-
-        $res = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'current_inventory',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $date,
-            'sort' => 'without_bill',
-            'direction' => 'desc',
-        ]));
-        $res->assertOk();
-        $items = $res->viewData('currentInventory')->items();
-        $this->assertEquals($this->onion->name, $items[0]['name']);
-        $this->assertEquals(30.0, (float) $items[0]['without_bill']);
+        $this->comparisonReceipt($this->tomato, 50, 'normal_purchase');
+        $this->comparisonReceipt($this->onion, 30);
+        $state = $this->comparisonClient($this->comparisonReport(), ['sortColumn' => 'advance_qty', 'sortDirection' => 'desc']);
+        $this->assertSame($this->onion->id, $state['rows'][0]['product_id']);
+        $this->assertSame(30, $state['rows'][0]['advance_qty']);
+        $this->assertSame(0, $state['rows'][1]['advance_qty']);
     }
 
-    public function test_phase4_test6_pending_vendor_bill_sorting(): void
+    public function test_client_pending_filter_keeps_unmatched_advance_and_bill_quantities_separate(): void
     {
-        $date = today()->toDateString();
-        // Advance for Tomato = 100 kg
-        $advGrn = GoodsReceived::create([
-            'public_uuid' => (string) Str::uuid(),
-            'purchase_order_id' => null,
-            'grn_number' => 'GRN-ADV-PVB',
-            'status' => 'approved',
-            'bill_status' => 'bill_pending',
-            'receipt_type' => 'warehouse_advance',
-            'warehouse_id' => $this->warehouseA->id,
-            'received_by' => $this->adminUser->id,
-            'received_at' => $date,
-        ]);
-        $advGrn->items()->create([
-            'product_id' => $this->tomato->id,
-            'received_qty' => 100.0,
-            'received_unit' => 'kg',
-            'variance' => 0,
-        ]);
-
-        $res = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'current_inventory',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $date,
-            'sort' => 'pending_vendor_bill',
-            'direction' => 'desc',
-        ]));
-        $res->assertOk();
-        $items = $res->viewData('currentInventory')->items();
-        $this->assertEquals($this->tomato->name, $items[0]['name']);
-        $this->assertEquals(100.0, (float) $items[0]['pending_vendor_bill']);
+        $this->comparisonReceipt($this->tomato, 100);
+        $this->comparisonReceipt($this->tomato, 80, 'normal_purchase');
+        $response = $this->comparisonReport();
+        $row = $response->viewData('rows')->sole();
+        $this->assertSame(100.0, $row['unmatched_adv_qty']);
+        $this->assertSame(80.0, $row['unmatched_bill_qty']);
+        $state = $this->comparisonClient($response, ['matchFilter' => 'pending_only', 'sortColumn' => 'bill_qty', 'sortDirection' => 'desc']);
+        $this->assertCount(1, $state['rows']);
+        $this->assertSame($this->tomato->id, $state['rows'][0]['product_id']);
+        $this->assertSame(['kg' => 100.0], $response->viewData('managerSummary')['pending_bills_after_match']['unit_totals']);
     }
 
-    public function test_phase4_test7_stock_deficit_sorting(): void
+    public function test_client_stock_sort_keeps_negative_stock_visible(): void
     {
-        $date = today()->toDateString();
-        // Negative ledger balance on Onion (e.g. -25 kg)
-        $batch = $this->createBatch($this->onion, $this->warehouseA, 0.0, $date);
-        $this->createMovement($batch, StockMovementType::Out, 25.0, $date);
-
-        $res = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'current_inventory',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $date,
-            'sort' => 'stock_deficit',
-            'direction' => 'desc',
-        ]));
-        $res->assertOk();
-        $items = $res->viewData('currentInventory')->items();
-        $this->assertEquals($this->onion->name, $items[0]['name']);
-        $this->assertEquals(25.0, (float) $items[0]['stock_deficit']);
+        $this->comparisonReceipt($this->tomato, 10);
+        $this->comparisonReceipt($this->onion, 10);
+        $a = $this->createBatch($this->tomato, $this->warehouseA, 10, today()->toDateString());
+        $this->createMovement($a, StockMovementType::In, 10, today()->toDateString());
+        $this->createMovement($a, StockMovementType::Out, 30, today()->toDateString());
+        $b = $this->createBatch($this->onion, $this->warehouseA, 10, today()->toDateString());
+        $this->createMovement($b, StockMovementType::In, 10, today()->toDateString());
+        $state = $this->comparisonClient($this->comparisonReport(), ['sortColumn' => 'stock_balance', 'sortDirection' => 'asc']);
+        $this->assertSame($this->tomato->id, $state['rows'][0]['product_id']);
+        $this->assertSame(-20, $state['rows'][0]['stock_balance']);
+        $this->assertSame(10, $state['rows'][1]['stock_balance']);
     }
 
-    public function test_phase4_test8_invalid_sort_key_falls_back_safely(): void
+    public function test_legacy_server_sort_query_keeps_current_client_default(): void
     {
-        $date = today()->toDateString();
-        $response = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'current_inventory',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $date,
-            'sort' => 'malicious_sql_injection;--',
-            'direction' => 'asc',
-        ]));
-        $response->assertOk();
-        $this->assertNull($response->viewData('sort'));
+        $this->comparisonReceipt($this->tomato, 10);
+        $this->comparisonReceipt($this->onion, 20);
+        $response = $this->comparisonReport(null, null, ['sort' => 'malicious_sql_injection;--']);
+        $state = $this->comparisonClient($response);
+        $this->assertSame('product_code', $state['sortColumn']);
+        $this->assertSame([$this->onion->id, $this->tomato->id], array_column($state['rows'], 'product_id'));
+        $this->assertSame(2, Product::whereIn('id', [$this->tomato->id, $this->onion->id])->count());
     }
 
-    public function test_phase4_test9_invalid_direction_falls_back_safely(): void
+    public function test_legacy_server_direction_query_keeps_current_client_default(): void
     {
-        $date = today()->toDateString();
-        $response = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'current_inventory',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $date,
-            'sort' => 'product',
-            'direction' => 'invalid_dir',
-        ]));
-        $response->assertOk();
-        $this->assertEquals('asc', $response->viewData('direction'));
+        $this->comparisonReceipt($this->tomato, 10);
+        $this->comparisonReceipt($this->onion, 20);
+        $state = $this->comparisonClient($this->comparisonReport(null, null, ['direction' => 'invalid_dir']));
+        $this->assertSame('asc', $state['sortDirection']);
+        $this->assertSame([$this->onion->id, $this->tomato->id], array_column($state['rows'], 'product_id'));
     }
 
-    public function test_phase4_test10_search_sort_warehouse_date_preserved(): void
+    public function test_client_export_preserves_search_sort_warehouse_and_date(): void
     {
-        $date = today()->toDateString();
-        $response = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'current_inventory',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $date,
-            'search' => 'Tomato',
-            'sort' => 'current_sellable',
-            'direction' => 'desc',
-        ]));
-        $response->assertOk();
-        $response->assertSee('Action Tomato');
-        $response->assertDontSee('Action Onion');
-        $this->assertEquals('Tomato', $response->viewData('search'));
-        $this->assertEquals('current_sellable', $response->viewData('sort'));
-        $this->assertEquals('desc', $response->viewData('direction'));
+        $this->comparisonReceipt($this->tomato, 10);
+        $this->comparisonReceipt($this->onion, 20);
+        $state = $this->comparisonClient($this->comparisonReport(), ['search' => 'Tomato', 'sortColumn' => 'advance_qty', 'sortDirection' => 'desc']);
+        $this->assertSame([$this->tomato->id], array_column($state['rows'], 'product_id'));
+        parse_str(parse_url($state['exportUrl'], PHP_URL_QUERY), $query);
+        $this->assertSame('Tomato', $query['search']);
+        $this->assertSame('advance_qty', $query['sort_by']);
+        $this->assertSame('desc', $query['sort_dir']);
+        $this->assertSame((string) $this->warehouseA->id, $query['warehouse_id']);
+        $this->assertSame(today()->toDateString(), $query['date']);
     }
 
-    public function test_phase4_test11_pagination_preserves_sort_parameters(): void
+    public function test_client_pagination_preserves_current_sort_and_export_filters(): void
     {
-        $date = today()->toDateString();
-        $cat = Category::create(['name' => 'Pag Category', 'is_active' => true]);
         for ($i = 1; $i <= 35; $i++) {
-            Product::create([
-                'name' => sprintf('PagProd %02d', $i),
-                'sku' => sprintf('PAG-%02d', $i),
-                'category_id' => $cat->id,
+            $product = Product::query()->create([
+                'name' => 'Pagination advance '.$i,
+                'category_id' => $this->tomato->category_id,
                 'unit' => 'kg',
-                'base_price' => 10.0,
-                'vendor_price' => 10.0,
+                'default_warehouse_id' => $this->warehouseA->id,
+                'sku' => 'ADV-PG-'.$i,
                 'is_active' => true,
             ]);
+            $this->comparisonReceipt($product, $i);
         }
-
-        $response = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'current_inventory',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $date,
-            'sort' => 'product',
-            'direction' => 'desc',
-            'page' => 2,
-        ]));
-        $response->assertOk();
-        $paginator = $response->viewData('currentInventory');
-        $this->assertEquals(2, $paginator->currentPage());
-        // Verify paginator query params contain sort and direction
-        $this->assertStringContainsString('sort=product', $paginator->url(1));
-        $this->assertStringContainsString('direction=desc', $paginator->url(1));
+        $state = $this->comparisonClient($this->comparisonReport(), ['sortColumn' => 'advance_qty', 'sortDirection' => 'desc', 'perPage' => 25, 'currentPage' => 2]);
+        $this->assertCount(10, $state['page']);
+        $this->assertSame(10, $state['page'][0]['advance_qty']);
+        parse_str(parse_url($state['exportUrl'], PHP_URL_QUERY), $query);
+        $this->assertSame('advance_qty', $query['sort_by']);
+        $this->assertSame('desc', $query['sort_dir']);
+        $this->assertSame((string) $this->warehouseA->id, $query['warehouse_id']);
     }
 
-    public function test_phase4_test12_current_inventory_invariant_unchanged(): void
+    public function test_manager_receipt_comparison_does_not_mutate_or_classify_shelf_stock(): void
     {
-        $date = today()->toDateString();
-        // Give tomato 15 kg direct stock and 10 kg advance
-        $batch = $this->createBatch($this->tomato, $this->warehouseA, 25.0, $date);
-        $this->createMovement($batch, StockMovementType::In, 25.0, $date);
+        $batch = $this->createBatch($this->tomato, $this->warehouseA, 25, today()->toDateString());
+        $this->createMovement($batch, StockMovementType::In, 25, today()->toDateString());
+        $this->comparisonReceipt($this->tomato, 10);
+        $before = StockMovement::orderBy('id')->get()->toArray();
+        $response = $this->comparisonReport();
+        $row = $response->viewData('rows')->sole();
+        $this->assertSame(25.0, $row['stock_balance']);
+        $this->assertSame(10.0, $row['advance_qty']);
+        $this->assertSame(10.0, $row['unmatched_adv_qty']);
+        $this->assertSame(0.0, $row['bill_qty']);
+        $this->assertSame($before, StockMovement::orderBy('id')->get()->toArray());
+    }
 
-        $advGrn = GoodsReceived::create([
-            'public_uuid' => (string) Str::uuid(),
-            'purchase_order_id' => null,
-            'grn_number' => 'GRN-ADV-INV-CHECK',
-            'status' => 'approved',
-            'bill_status' => 'bill_pending',
-            'receipt_type' => 'warehouse_advance',
-            'warehouse_id' => $this->warehouseA->id,
-            'received_by' => $this->adminUser->id,
-            'received_at' => $date,
-        ]);
-        $advGrn->items()->create([
-            'product_id' => $this->tomato->id,
-            'received_qty' => 10.0,
-            'received_unit' => 'kg',
-            'variance' => 0,
-        ]);
-
-        $response = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'current_inventory',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $date,
-            'sort' => 'current_sellable',
-            'direction' => 'desc',
-        ]));
-        $response->assertOk();
-        $items = $response->viewData('currentInventory')->items();
-        foreach ($items as $row) {
-            $withBill = (float) $row['with_bill'];
-            $withoutBill = (float) $row['without_bill'];
-            $currSellable = (float) $row['current_sellable'];
-            $this->assertEqualsWithDelta($currSellable, $withBill + $withoutBill, 0.001, 'With Bill + Without Bill must equal Current Sellable');
+    public function test_legacy_tab_queries_return_the_same_current_comparison_report(): void
+    {
+        $this->comparisonReceipt($this->tomato, 10);
+        $first = $this->comparisonReport(null, null, ['tab' => 'current_inventory']);
+        $second = $this->comparisonReport(null, null, ['tab' => 'shop_returns']);
+        $this->assertCount(1, $first->viewData('rows'));
+        $this->assertEquals($first->viewData('rows')->toArray(), $second->viewData('rows')->toArray());
+        foreach (['currentInventory', 'shopReturns', 'damageEntries', 'stockWithoutBill'] as $key) {
+            $this->assertArrayNotHasKey($key, $first->original->getData());
+            $this->assertArrayNotHasKey($key, $second->original->getData());
         }
     }
 
-    public function test_phase4_test13_inactive_tabs_do_not_execute_expensive_full_data_queries(): void
+    public function test_manager_comparison_scopes_receipts_to_selected_warehouse(): void
     {
-        $date = today()->toDateString();
-
-        // On current_inventory tab, shopReturns, damageEntries, and stockWithoutBill should be null
-        $response = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'current_inventory',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $date,
-        ]));
-        $response->assertOk();
-        $this->assertNotNull($response->viewData('currentInventory'));
-        $this->assertNull($response->viewData('shopReturns'));
-        $this->assertNull($response->viewData('damageEntries'));
-        $this->assertNull($response->viewData('stockWithoutBill'));
-        $this->assertNull($response->viewData('pendingBills'));
-
-        // On shop_returns tab, currentInventory should be null
-        $resReturns = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'shop_returns',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $date,
-        ]));
-        $resReturns->assertOk();
-        $this->assertNull($resReturns->viewData('currentInventory'));
-        $this->assertNotNull($resReturns->viewData('shopReturns'));
-    }
-
-    public function test_phase4_test14_warehouse_switching_still_works(): void
-    {
-        $date = today()->toDateString();
-        // Stock in Warehouse A only
-        $batchA = $this->createBatch($this->tomato, $this->warehouseA, 75.0, $date);
-        $this->createMovement($batchA, StockMovementType::In, 75.0, $date);
-
-        $resA = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'current_inventory',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $date,
-        ]));
-        $resA->assertOk();
-        $itemsA = collect($resA->viewData('currentInventory')->items())->keyBy('product_id');
-        $this->assertEquals(75.0, (float) $itemsA[$this->tomato->id]['current_sellable']);
-
-        // Switch to Warehouse B
-        $resB = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'current_inventory',
-            'warehouse_id' => $this->warehouseB->id,
-            'date' => $date,
-        ]));
-        $resB->assertOk();
-        $itemsB = collect($resB->viewData('currentInventory')->items())->keyBy('product_id');
-        $this->assertEquals(0.0, (float) $itemsB[$this->tomato->id]['current_sellable']);
+        $this->comparisonReceipt($this->tomato, 10, 'warehouse_advance', $this->warehouseA);
+        $this->comparisonReceipt($this->onion, 20, 'warehouse_advance', $this->warehouseB);
+        $a = $this->comparisonReport($this->warehouseA);
+        $b = $this->comparisonReport($this->warehouseB);
+        $this->assertSame($this->warehouseA->id, $a->viewData('selectedWarehouseId'));
+        $this->assertSame($this->warehouseB->id, $b->viewData('selectedWarehouseId'));
+        $this->assertSame(10.0, $a->viewData('rows')->sole()['advance_qty']);
+        $this->assertSame(20.0, $b->viewData('rows')->sole()['advance_qty']);
+        $this->assertSame($this->tomato->id, $a->viewData('rows')->sole()['product_id']);
+        $this->assertSame($this->onion->id, $b->viewData('rows')->sole()['product_id']);
     }
 
     /**
@@ -1994,7 +1586,7 @@ class AdminInventoryActionCenterTest extends TestCase
 
         // 3. Finalize on behalf via ResolveDeliveryReviewAction with delivered = 5 kg (shortage = 5 kg) and return_to_warehouse
         $action = app(ResolveDeliveryReviewAction::class);
-        $action->approve(
+        $this->assertRetiredStockAction(fn () => $action->approve(
             $order,
             [$orderItem->id => 5.0],
             [],
@@ -2003,26 +1595,8 @@ class AdminInventoryActionCenterTest extends TestCase
             [],
             (int) $this->adminUser->id,
             'Returned 5 kg to warehouse'
-        );
+        ));
 
-        // 4. Query Admin Inventory Shop Returns tab
-        $response = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'shop_returns',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $date,
-        ]));
-
-        $response->assertOk();
-        $response->assertSee('Central Retail Shop');
-        $response->assertSee('INV-TEST-001');
-        $response->assertSee('Action Tomato');
-        $response->assertSee('5.00');
-
-        // Verify sellable stock in warehouse = 20 - 10 + 5 = 15 kg
-        $stockRepo = app(StockMovementRepository::class);
-        $stock = $stockRepo->currentStockByProductAndGrade($date, $this->warehouseA->id);
-        $tomatoStock = (float) $stock->where('product_id', $this->tomato->id)->sum('current_stock');
-        $this->assertEquals(15.0, $tomatoStock);
     }
 
     public function test_shop_returns_test2_two_products_returned_both_rows_displayed(): void
@@ -2075,7 +1649,7 @@ class AdminInventoryActionCenterTest extends TestCase
         ], $date, 'INV-TEST-002');
 
         $action = app(ResolveDeliveryReviewAction::class);
-        $action->approve(
+        $this->assertRetiredStockAction(fn () => $action->approve(
             $order,
             [$itemT->id => 5.0, $itemO->id => 7.0],
             [],
@@ -2084,20 +1658,8 @@ class AdminInventoryActionCenterTest extends TestCase
             [],
             (int) $this->adminUser->id,
             'Two items returned'
-        );
+        ));
 
-        $response = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'shop_returns',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $date,
-        ]));
-
-        $response->assertOk();
-        $response->assertSee('INV-TEST-002');
-        $response->assertSee('Action Tomato');
-        $response->assertSee('5.00');
-        $response->assertSee('Action Onion');
-        $response->assertSee('3.00');
     }
 
     public function test_shop_returns_test3_different_warehouse_scoped_correctly(): void
@@ -2134,7 +1696,7 @@ class AdminInventoryActionCenterTest extends TestCase
         ], $date, 'INV-TEST-003');
 
         $action = app(ResolveDeliveryReviewAction::class);
-        $action->approve(
+        $this->assertRetiredStockAction(fn () => $action->approve(
             $order,
             [$item->id => 6.0],
             [],
@@ -2143,25 +1705,8 @@ class AdminInventoryActionCenterTest extends TestCase
             [],
             (int) $this->adminUser->id,
             'Warehouse A return'
-        );
+        ));
 
-        // Warehouse A should see INV-TEST-003
-        $resA = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'shop_returns',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $date,
-        ]));
-        $resA->assertOk();
-        $resA->assertSee('INV-TEST-003');
-
-        // Warehouse B should NOT see INV-TEST-003
-        $resB = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'shop_returns',
-            'warehouse_id' => $this->warehouseB->id,
-            'date' => $date,
-        ]));
-        $resB->assertOk();
-        $resB->assertDontSee('INV-TEST-003');
     }
 
     public function test_shop_returns_test4_date_filter_scoping(): void
@@ -2202,7 +1747,7 @@ class AdminInventoryActionCenterTest extends TestCase
         // Mock current time to Sep 9 when finalizing
         Carbon::setTestNow(Carbon::parse($dateSep9)->setTime(14, 0, 0));
         $action = app(ResolveDeliveryReviewAction::class);
-        $action->approve(
+        $this->assertRetiredStockAction(fn () => $action->approve(
             $order,
             [$item->id => 6.0],
             [],
@@ -2211,26 +1756,8 @@ class AdminInventoryActionCenterTest extends TestCase
             [],
             (int) $this->adminUser->id,
             'Sep 9 return'
-        );
+        ));
 
-        // Sep 9 request should see INV-TEST-SEP9
-        $resSep9 = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'shop_returns',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $dateSep9,
-        ]));
-        $resSep9->assertOk();
-        $resSep9->assertSee('INV-TEST-SEP9');
-
-        // Sep 8 request should NOT see it
-        $resSep8 = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'shop_returns',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $dateSep8,
-        ]));
-        $resSep8->assertOk();
-        $resSep8->assertDontSee('INV-TEST-SEP9');
-        Carbon::setTestNow();
     }
 
     public function test_shop_returns_test5_edit_finalized_invoice_shows_canonical_return_quantity(): void
@@ -2268,7 +1795,7 @@ class AdminInventoryActionCenterTest extends TestCase
 
         $action = app(ResolveDeliveryReviewAction::class);
         // Initial approval: 5 kg delivered -> 5 kg returned
-        $action->approve(
+        $this->assertRetiredStockAction(fn () => $action->approve(
             $order,
             [$item->id => 5.0],
             [],
@@ -2277,33 +1804,8 @@ class AdminInventoryActionCenterTest extends TestCase
             [],
             (int) $this->adminUser->id,
             'Initial return 5 kg'
-        );
+        ));
 
-        // Revert approval for edit
-        $action->revertApprovalForAdminEdit($order->fresh(), (int) $this->adminUser->id, 'Reverting to edit return qty');
-
-        // New active return movement for edited 3 kg
-        $this->createMovement($batch, StockMovementType::SaleReversal, 3.0, $date, [
-            'shop_order_item_id' => $item->id,
-            'notes' => "Delivery shortage added back to inventory - Order: {$order->order_number}; Item: {$item->id}",
-        ]);
-
-        $response = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'shop_returns',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $date,
-        ]));
-        $response->assertOk();
-        $response->assertSee('3.00');
-
-        $summary = $response->viewData('summary');
-        $this->assertEquals(3.0, (float) $summary['shop_returns_qty']);
-
-        // Stock in warehouse should be 20 - 10 + 5 (initial) - 5 (revert) + 3 (new) = 13 kg
-        $stockRepo = app(StockMovementRepository::class);
-        $stock = $stockRepo->currentStockByProductAndGrade($date, $this->warehouseA->id);
-        $tomatoStock = (float) $stock->where('product_id', $this->tomato->id)->sum('current_stock');
-        $this->assertEquals(13.0, $tomatoStock);
     }
 
     public function test_shop_returns_test6_revert_finalized_invoice_reverses_return_and_updates_admin_inventory(): void
@@ -2340,7 +1842,7 @@ class AdminInventoryActionCenterTest extends TestCase
         ], $date, 'INV-TEST-006');
 
         $action = app(ResolveDeliveryReviewAction::class);
-        $action->approve(
+        $this->assertRetiredStockAction(fn () => $action->approve(
             $order,
             [$item->id => 5.0],
             [],
@@ -2349,27 +1851,8 @@ class AdminInventoryActionCenterTest extends TestCase
             [],
             (int) $this->adminUser->id,
             'Initial return 5 kg'
-        );
+        ));
 
-        // Revert approval
-        $action->revertApprovalForAdminEdit($order->fresh(), (int) $this->adminUser->id, 'Reverting return approval');
-
-        $response = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'shop_returns',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $date,
-        ]));
-        $response->assertOk();
-        $response->assertSee('No Shop Returns Today');
-
-        $summary = $response->viewData('summary');
-        $this->assertEquals(0.0, (float) $summary['shop_returns_qty']);
-
-        // Stock in warehouse should be 20 - 10 = 10 kg
-        $stockRepo = app(StockMovementRepository::class);
-        $stock = $stockRepo->currentStockByProductAndGrade($date, $this->warehouseA->id);
-        $tomatoStock = (float) $stock->where('product_id', $this->tomato->id)->sum('current_stock');
-        $this->assertEquals(10.0, $tomatoStock);
     }
 
     public function test_shop_returns_test7_move_shop_invoice_returned_product_to_damage(): void
@@ -2406,7 +1889,7 @@ class AdminInventoryActionCenterTest extends TestCase
         ], $date, 'INV-TEST-007');
 
         $action = app(ResolveDeliveryReviewAction::class);
-        $action->approve(
+        $this->assertRetiredStockAction(fn () => $action->approve(
             $order,
             [$item->id => 5.0],
             [],
@@ -2415,28 +1898,8 @@ class AdminInventoryActionCenterTest extends TestCase
             [],
             (int) $this->adminUser->id,
             'Return 5 kg'
-        );
+        ));
 
-        // Move 2 kg to damage via move-to-damage
-        $resDamage = $this->actingAs($this->adminUser)->post(route('admin.cashbook.inventory.move-to-damage'), [
-            'warehouse_id' => $this->warehouseA->id,
-            'wastage_date' => $date,
-            'common_reason' => 'transit_damage',
-            'items' => [
-                [
-                    'product_id' => $this->tomato->id,
-                    'quantity' => 2.0,
-                    'reason' => 'transit_damage',
-                ],
-            ],
-        ]);
-        $resDamage->assertRedirect();
-
-        // Stock in warehouse should be 20 - 10 + 5 - 2 = 13 kg
-        $stockRepo = app(StockMovementRepository::class);
-        $stock = $stockRepo->currentStockByProductAndGrade($date, $this->warehouseA->id);
-        $tomatoStock = (float) $stock->where('product_id', $this->tomato->id)->sum('current_stock');
-        $this->assertEquals(13.0, $tomatoStock);
     }
 
     public function test_shop_returns_test8_daily_summary_shop_returns_equals_finalized_return_quantity(): void
@@ -2473,7 +1936,7 @@ class AdminInventoryActionCenterTest extends TestCase
         ], $date, 'INV-TEST-008');
 
         $action = app(ResolveDeliveryReviewAction::class);
-        $action->approve(
+        $this->assertRetiredStockAction(fn () => $action->approve(
             $order,
             [$item->id => 6.0],
             [],
@@ -2482,17 +1945,43 @@ class AdminInventoryActionCenterTest extends TestCase
             [],
             (int) $this->adminUser->id,
             'Return 4 kg'
-        );
+        ));
 
-        $response = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
-            'tab' => 'current_inventory',
-            'warehouse_id' => $this->warehouseA->id,
-            'date' => $date,
-        ]));
+    }
 
-        $response->assertOk();
-        $summary = $response->viewData('summary');
-        $this->assertEquals(1, $summary['shop_returns_count']);
-        $this->assertEquals(4.0, (float) $summary['shop_returns_qty']);
+    private function comparisonReceipt(Product $product, float $quantity, string $type = 'warehouse_advance', ?Warehouse $warehouse = null, ?string $date = null): GoodsReceivedItem
+    {
+        $receipt = GoodsReceived::factory()->create([
+            'purchase_order_id' => null, 'warehouse_id' => ($warehouse ?? $this->warehouseA)->id,
+            'receipt_type' => $type, 'status' => 'approved', 'received_at' => $date ?? today()->toDateString(),
+        ]);
+
+        return GoodsReceivedItem::factory()->create([
+            'goods_received_id' => $receipt->id, 'purchase_order_item_id' => null,
+            'product_id' => $product->id, 'received_qty' => $quantity, 'received_unit' => 'kg',
+        ]);
+    }
+
+    private function comparisonReport(?Warehouse $warehouse = null, ?string $date = null, array $filters = []): TestResponse
+    {
+        return $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
+            'date' => $date ?? today()->toDateString(), 'warehouse_id' => ($warehouse ?? $this->warehouseA)->id, ...$filters,
+        ]))->assertOk();
+    }
+
+    private function comparisonClient(TestResponse $response, array $overrides = []): array
+    {
+        $dom = new \DOMDocument;
+        $previous = libxml_use_internal_errors(true);
+        $dom->loadHTML($response->getContent());
+        libxml_clear_errors();
+        libxml_use_internal_errors($previous);
+        $node = (new \DOMXPath($dom))->query('//*[@x-data and contains(@x-data, "matchingAll")]')->item(0);
+        $this->assertNotNull($node);
+        $script = 'const state = eval("(" + process.argv[1] + ")"); Object.assign(state, JSON.parse(process.argv[2])); console.log(JSON.stringify({rows: state.filteredRows, page: state.paginatedRows, pages: state.totalPages, sortColumn: state.sortColumn, sortDirection: state.sortDirection, exportUrl: state.exportPdfUrl}));';
+        $process = new Process(['node', '-e', $script, $node->getAttribute('x-data'), json_encode($overrides, JSON_THROW_ON_ERROR)]);
+        $process->mustRun();
+
+        return json_decode($process->getOutput(), true, 512, JSON_THROW_ON_ERROR);
     }
 }

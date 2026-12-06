@@ -1257,7 +1257,7 @@ class WarehouseReceiverController extends Controller
                         $diff = $purchasedQty - $receivedQty;
 
                         if ($diff > 0.0) {
-                            app(WastageService::class)->record(new WastageEntryData(
+                            app(WastageService::class)->recordReceivingDiscrepancy(new WastageEntryData(
                                 productId: $batch->product_id,
                                 batchId: $batch->id,
                                 grade: 'U',

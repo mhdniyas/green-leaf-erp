@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Tests\Feature\Purchasing;
 
 use App\Enums\Inventory\BatchStatus;
+use App\Models\AdvanceReceiveMatch;
 use App\Models\BillReconciliation;
 use App\Models\BillReconciliationLine;
 use App\Models\Category;
@@ -162,6 +163,45 @@ class AdvanceInventoryDailyReconciliationTest extends TestCase
         ?Warehouse $warehouse = null
     ): BillReconciliation {
         $wh = $warehouse ?? $this->warehouseA;
+        $bill = GoodsReceived::factory()->create([
+            'purchase_order_id' => null,
+            'warehouse_id' => $wh->id,
+            'receipt_type' => 'normal_purchase',
+            'status' => 'approved',
+            'received_at' => $confirmedDate,
+            'received_by' => $this->adminUser->id,
+        ]);
+        $billItem = GoodsReceivedItem::factory()->create([
+            'purchase_order_item_id' => null,
+            'goods_received_id' => $bill->id,
+            'product_id' => $product->id,
+            'received_qty' => $billBaseQty,
+            'received_unit' => $product->unit,
+        ]);
+        $remaining = $advanceMatchedBaseQty;
+        foreach (GoodsReceivedItem::where('product_id', $product->id)->whereHas('goodsReceived', fn ($q) => $q
+            ->where('receipt_type', 'warehouse_advance')->where('warehouse_id', $wh->id)
+            ->whereDate('received_at', $confirmedDate))->orderBy('id')->get() as $advanceItem) {
+            $available = (float) $advanceItem->received_qty * ($product->conversionToBaseForUnit($advanceItem->received_unit) ?? 1);
+            $quantity = min($remaining, $available);
+            if ($quantity <= 0) {
+                break;
+            }
+            AdvanceReceiveMatch::create([
+                'advance_goods_received_id' => $advanceItem->goods_received_id,
+                'advance_goods_received_item_id' => $advanceItem->id,
+                'bill_goods_received_id' => $bill->id,
+                'bill_goods_received_item_id' => $billItem->id,
+                'product_id' => $product->id,
+                'matched_qty' => $quantity,
+                'matched_unit' => $product->unit,
+                'base_qty' => $quantity,
+                'conversion_to_base' => 1,
+                'confirmed_by' => $this->adminUser->id,
+                'confirmed_at' => $confirmedDate,
+            ]);
+            $remaining -= $quantity;
+        }
         $recon = BillReconciliation::create([
             'warehouse_id' => $wh->id,
             'source_type' => $advanceMatchedBaseQty > 0 ? ($newReceiveBaseQty > 0 ? 'mixed' : 'advance') : 'normal',
@@ -222,13 +262,13 @@ class AdvanceInventoryDailyReconciliationTest extends TestCase
 
         $tomRow = $data->firstWhere('product_id', $this->tomato->id);
         $this->assertNotNull($tomRow);
-        $this->assertEquals(100.0, (float) $tomRow['physical_base_qty']);
-        $this->assertEquals(0.0, (float) $tomRow['billed_base_qty']);
-        $this->assertEquals(100.0, (float) $tomRow['difference_base_qty']);
-        $this->assertEquals('excess', $tomRow['difference_type']);
+        $this->assertEquals(100.0, (float) $tomRow['advance_qty']);
+        $this->assertEquals(0.0, (float) $tomRow['bill_qty']);
+        $this->assertEquals(100.0, (float) $tomRow['diff']);
+        $this->assertGreaterThan(0, $tomRow['diff']);
     }
 
-    public function test_2_previous_day_unresolved_excess_carries_forward(): void
+    public function test_2_previous_day_receipts_are_excluded_from_current_day_comparison(): void
     {
         // 02 Sep: 40 KG Tomato advance received
         $this->createAdvanceReceipt($this->tomato, 40.0, 'kg', '2026-09-02');
@@ -244,32 +284,25 @@ class AdvanceInventoryDailyReconciliationTest extends TestCase
 
         $this->assertNotNull($tomRow);
         // Total physical as of 03 Sep = 40 + 100 = 140 KG
-        $this->assertEquals(140.0, (float) $tomRow['physical_base_qty']);
+        $this->assertEquals(100.0, (float) $tomRow['advance_qty']);
         // Total billed as of 03 Sep = 75 KG
-        $this->assertEquals(75.0, (float) $tomRow['billed_base_qty']);
+        $this->assertEquals(75.0, (float) $tomRow['bill_qty']);
         // Closing diff = 140 - 75 = +65 KG excess
-        $this->assertEquals(65.0, (float) $tomRow['difference_base_qty']);
-        $this->assertEquals('excess', $tomRow['difference_type']);
+        $this->assertEquals(25.0, (float) $tomRow['diff']);
+        $this->assertGreaterThan(0, $tomRow['diff']);
     }
 
-    public function test_3_previous_day_shortage_carries_forward(): void
+    public function test_3_previous_day_shortage_is_not_carried_into_another_business_day(): void
     {
-        // 02 Sep: Advance receipt 355 KG
         $this->createAdvanceReceipt($this->onion, 355.0, 'kg', '2026-09-02');
-        // 02 Sep: Vendor bill confirmed for 400 KG (short delivery: no new stock arrived)
         $this->createConfirmedBillReconciliation($this->onion, 400.0, 355.0, 0.0, '2026-09-02');
-
-        // Check 03 Sep
-        $response = $this->getJson('/api/v1/purchasing/advance-inventory?warehouse_id='.$this->warehouseA->id.'&date=2026-09-03');
-
-        $response->assertOk();
-        $oniRow = collect($response->json('data'))->firstWhere('product_id', $this->onion->id);
-
-        $this->assertNotNull($oniRow);
-        $this->assertEquals(355.0, (float) $oniRow['physical_base_qty']);
-        $this->assertEquals(400.0, (float) $oniRow['billed_base_qty']);
-        $this->assertEquals(-45.0, (float) $oniRow['difference_base_qty']);
-        $this->assertEquals('short', $oniRow['difference_type']);
+        $source = $this->getJson('/api/v1/purchasing/advance-inventory?warehouse_id='.$this->warehouseA->id.'&date=2026-09-02')->assertOk();
+        $row = collect($source->json('data'))->firstWhere('product_id', $this->onion->id);
+        $this->assertEquals(355.0, $row['advance_qty']);
+        $this->assertEquals(400.0, $row['bill_qty']);
+        $this->assertEquals(-45.0, $row['diff']);
+        $this->getJson('/api/v1/purchasing/advance-inventory?warehouse_id='.$this->warehouseA->id.'&date=2026-09-03')
+            ->assertOk()->assertJsonCount(0, 'data');
     }
 
     public function test_4_partial_matching_updates_difference(): void
@@ -282,10 +315,10 @@ class AdvanceInventoryDailyReconciliationTest extends TestCase
         $response->assertOk();
         $tomRow = collect($response->json('data'))->firstWhere('product_id', $this->tomato->id);
 
-        $this->assertEquals(100.0, (float) $tomRow['physical_base_qty']);
-        $this->assertEquals(40.0, (float) $tomRow['billed_base_qty']);
-        $this->assertEquals(60.0, (float) $tomRow['difference_base_qty']);
-        $this->assertEquals('excess', $tomRow['difference_type']);
+        $this->assertEquals(100.0, (float) $tomRow['advance_qty']);
+        $this->assertEquals(40.0, (float) $tomRow['bill_qty']);
+        $this->assertEquals(60.0, (float) $tomRow['diff']);
+        $this->assertGreaterThan(0, $tomRow['diff']);
     }
 
     public function test_5_full_matching_reaches_zero_balanced(): void
@@ -298,28 +331,25 @@ class AdvanceInventoryDailyReconciliationTest extends TestCase
         $response->assertOk();
         $potRow = collect($response->json('data'))->firstWhere('product_id', $this->potato->id);
 
-        $this->assertEquals(220.0, (float) $potRow['physical_base_qty']);
-        $this->assertEquals(220.0, (float) $potRow['billed_base_qty']);
-        $this->assertEquals(0.0, (float) $potRow['difference_base_qty']);
+        $this->assertEquals(220.0, (float) $potRow['advance_qty']);
+        $this->assertEquals(220.0, (float) $potRow['bill_qty']);
+        $this->assertEquals(0.0, (float) $potRow['diff']);
         $this->assertEquals('balanced', $potRow['difference_type']);
     }
 
-    public function test_6_multi_unit_conversion_uses_base_units_correctly(): void
+    public function test_6_manager_comparison_keeps_unlike_units_separate_from_base_stock_quantity(): void
     {
-        // 4 crates Tomato (1 crate = 25 kg) = 100 KG
         $this->createAdvanceReceipt($this->tomato, 4.0, 'crate', '2026-09-03');
-        // Bill for 50 KG confirmed
         $this->createConfirmedBillReconciliation($this->tomato, 50.0, 50.0, 0.0, '2026-09-03');
-
-        $response = $this->getJson('/api/v1/purchasing/advance-inventory?warehouse_id='.$this->warehouseA->id.'&date=2026-09-03');
-
-        $response->assertOk();
-        $tomRow = collect($response->json('data'))->firstWhere('product_id', $this->tomato->id);
-
-        $this->assertEquals('KG', $tomRow['base_unit']);
-        $this->assertEquals(100.0, (float) $tomRow['physical_base_qty']);
-        $this->assertEquals(50.0, (float) $tomRow['billed_base_qty']);
-        $this->assertEquals(50.0, (float) $tomRow['difference_base_qty']);
+        $response = $this->getJson('/api/v1/purchasing/advance-inventory?warehouse_id='.$this->warehouseA->id.'&date=2026-09-03')->assertOk();
+        $row = collect($response->json('data'))->firstWhere('product_id', $this->tomato->id);
+        $this->assertSame('crate vs kg', $row['unit']);
+        $this->assertTrue($row['unit_mismatch']);
+        $this->assertSame('fix_unit', $row['action_type']);
+        $this->assertEquals(4.0, $row['advance_qty']);
+        $this->assertEquals(50.0, $row['bill_qty']);
+        $this->assertEquals(100.0, $row['stock_balance']);
+        $this->assertSame('kg', $row['stock_unit']);
     }
 
     public function test_7_warehouse_isolation(): void
@@ -331,48 +361,28 @@ class AdvanceInventoryDailyReconciliationTest extends TestCase
         $resA = $this->getJson('/api/v1/purchasing/advance-inventory?warehouse_id='.$this->warehouseA->id.'&date=2026-09-03');
         $resA->assertOk();
         $tomA = collect($resA->json('data'))->firstWhere('product_id', $this->tomato->id);
-        $this->assertEquals(100.0, (float) $tomA['physical_base_qty']);
+        $this->assertEquals(100.0, (float) $tomA['advance_qty']);
 
         // Warehouse B query
         $resB = $this->getJson('/api/v1/purchasing/advance-inventory?warehouse_id='.$this->warehouseB->id.'&date=2026-09-03');
         $resB->assertOk();
         $tomB = collect($resB->json('data'))->firstWhere('product_id', $this->tomato->id);
-        $this->assertEquals(200.0, (float) $tomB['physical_base_qty']);
+        $this->assertEquals(200.0, (float) $tomB['advance_qty']);
     }
 
-    public function test_8_historical_as_of_date_and_specific_finalization_sequence(): void
+    public function test_8_comparison_uses_each_evidenced_business_day_without_rewriting_prior_day(): void
     {
-        // 1. Advance physically received Sep 1 (500 KG)
         $this->createAdvanceReceipt($this->tomato, 500.0, 'kg', '2026-09-01');
-
-        // 2. Bill remains pending through Sep 2 (no confirmed bill reconciliation)
-
-        // Query Sep 2 => Billed must remain 0, Advance must be +500
-        $resSep2 = $this->getJson('/api/v1/purchasing/advance-inventory?warehouse_id='.$this->warehouseA->id.'&date=2026-09-02');
-        $resSep2->assertOk();
-        $tomSep2 = collect($resSep2->json('data'))->firstWhere('product_id', $this->tomato->id);
-        $this->assertEquals(0.0, (float) $tomSep2['billed_base_qty']);
-        $this->assertEquals(500.0, (float) $tomSep2['physical_base_qty']);
-        $this->assertEquals(500.0, (float) $tomSep2['difference_base_qty']);
-
-        // 3. Bill reconciliation confirmed Sep 3 (400 KG)
-        $this->createConfirmedBillReconciliation($this->tomato, 400.0, 400.0, 0.0, '2026-09-03');
-
-        // Query Sep 3 => Billed 400, Physical 500, Advance +100
-        $resSep3 = $this->getJson('/api/v1/purchasing/advance-inventory?warehouse_id='.$this->warehouseA->id.'&date=2026-09-03');
-        $resSep3->assertOk();
-        $tomSep3 = collect($resSep3->json('data'))->firstWhere('product_id', $this->tomato->id);
-        $this->assertEquals(400.0, (float) $tomSep3['billed_base_qty']);
-        $this->assertEquals(500.0, (float) $tomSep3['physical_base_qty']);
-        $this->assertEquals(100.0, (float) $tomSep3['difference_base_qty']);
-
-        // 4. Query Sep 2 AGAIN => Billed MUST STILL BE 0 (no retroactive alteration)
-        $resSep2Again = $this->getJson('/api/v1/purchasing/advance-inventory?warehouse_id='.$this->warehouseA->id.'&date=2026-09-02');
-        $resSep2Again->assertOk();
-        $tomSep2Again = collect($resSep2Again->json('data'))->firstWhere('product_id', $this->tomato->id);
-        $this->assertEquals(0.0, (float) $tomSep2Again['billed_base_qty']);
-        $this->assertEquals(500.0, (float) $tomSep2Again['physical_base_qty']);
-        $this->assertEquals(500.0, (float) $tomSep2Again['difference_base_qty']);
+        $before = $this->getJson('/api/v1/purchasing/advance-inventory?warehouse_id='.$this->warehouseA->id.'&date=2026-09-01')->assertOk()->json('data');
+        $this->getJson('/api/v1/purchasing/advance-inventory?warehouse_id='.$this->warehouseA->id.'&date=2026-09-02')->assertOk()->assertJsonCount(0, 'data');
+        $this->createConfirmedBillReconciliation($this->tomato, 400.0, 0.0, 0.0, '2026-09-03');
+        $response = $this->getJson('/api/v1/purchasing/advance-inventory?warehouse_id='.$this->warehouseA->id.'&date=2026-09-03')->assertOk();
+        $row = collect($response->json('data'))->firstWhere('product_id', $this->tomato->id);
+        $this->assertEquals(0.0, $row['advance_qty']);
+        $this->assertEquals(400.0, $row['bill_qty']);
+        $this->assertEquals(-400.0, $row['diff']);
+        $after = $this->getJson('/api/v1/purchasing/advance-inventory?warehouse_id='.$this->warehouseA->id.'&date=2026-09-01')->assertOk()->json('data');
+        $this->assertSame($before, $after);
     }
 
     public function test_9_product_search(): void

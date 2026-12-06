@@ -274,6 +274,14 @@ class GoodsReceived extends Model
             });
     }
 
+    public function scopeBillReconciliationEligible(Builder $query): Builder
+    {
+        return $query->where(function (Builder $evidence): void {
+            $evidence->whereDoesntHave('purchaseInvoices')
+                ->orWhereHas('purchaseInvoices', fn (Builder $invoice) => $invoice->where('status', '!=', 'cancelled'));
+        });
+    }
+
     public function scopeNormalPurchase(Builder $query): Builder
     {
         return $query->where('goods_received.receipt_type', 'normal_purchase');

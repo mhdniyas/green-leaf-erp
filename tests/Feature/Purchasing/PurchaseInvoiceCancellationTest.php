@@ -13,13 +13,16 @@ use App\Models\PurchaseInvoice;
 use App\Models\PurchaseInvoicePayment;
 use App\Models\PurchaserCredit;
 use App\Models\StockBatch;
+use App\Models\StockMovement;
 use App\Models\Supplier;
 use App\Models\User;
 use App\Models\VendorSettlement;
 use App\Models\VendorSettlementAllocation;
+use App\Services\Purchasing\PurchaseInvoiceService;
 use Database\Seeders\RolePermissionSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
 
@@ -188,6 +191,45 @@ class PurchaseInvoiceCancellationTest extends TestCase
             ->assertSee('CANCELLED')
             ->assertSee('Test invoice')
             ->assertDontSee('Record Payment');
+    }
+
+    public function test_admin_cannot_reactivate_cancelled_invoice_through_payment_or_status_updates(): void
+    {
+        [$invoice] = $this->invoiceWithReceivedStock();
+        $staleInvoice = $invoice->fresh();
+        $invoice->update(['status' => InvoiceStatus::Cancelled, 'payment_status' => 'cancelled']);
+        $before = $invoice->fresh()->getRawOriginal();
+        $movementCount = StockMovement::count();
+        $journalCount = JournalEntry::count();
+
+        $this->actingAs($this->admin)->patchJson(route('purchasing.invoices.update-payment', $invoice), [
+            'payment_method' => 'Cash', 'paid_amount' => 10,
+        ])->assertUnprocessable()->assertJsonValidationErrors('invoice');
+        $this->postJson(route('purchasing.invoices.update-status', $invoice), ['status' => 'paid'])
+            ->assertUnprocessable()->assertJsonValidationErrors('invoice');
+
+        try {
+            app(PurchaseInvoiceService::class)->updatePayment($staleInvoice, [
+                'payment_method' => 'Cash', 'paid_amount' => 10, 'payment_note' => null, 'payment_details' => null,
+            ]);
+            $this->fail('A stale invoice instance must not bypass cancellation.');
+        } catch (ValidationException $exception) {
+            $this->assertArrayHasKey('invoice', $exception->errors());
+        }
+
+        $this->postJson(route('purchasing.invoices.fix-calculation', $invoice))
+            ->assertUnprocessable()->assertJsonValidationErrors('invoice');
+        try {
+            app(PurchaseInvoiceService::class)->fixCalculationError($staleInvoice);
+            $this->fail('Recalculation must not reactivate a cancelled invoice.');
+        } catch (ValidationException $exception) {
+            $this->assertArrayHasKey('invoice', $exception->errors());
+        }
+
+        $this->assertSame($before, $invoice->fresh()->getRawOriginal());
+        $this->assertSame($movementCount, StockMovement::count());
+        $this->assertSame($journalCount, JournalEntry::count());
+        $this->assertSame(0, PurchaseInvoicePayment::where('purchase_invoice_id', $invoice->id)->count());
     }
 
     /**

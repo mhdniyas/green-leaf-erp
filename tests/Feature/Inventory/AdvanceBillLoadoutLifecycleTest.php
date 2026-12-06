@@ -225,12 +225,14 @@ class AdvanceBillLoadoutLifecycleTest extends TestCase
                 'unit' => 'kg',
             ]],
         ];
-        $this->postJson("/api/v1/purchasing/grns/{$billGrn->id}/advance-matches", $payload)->assertOk();
+        $beforeMovements = StockMovement::query()->orderBy('id')->get()->toArray();
+        $this->postJson("/api/v1/purchasing/grns/{$billGrn->id}/advance-matches", $payload)
+            ->assertUnprocessable()->assertJsonValidationErrors('inventory');
+        $this->assertSame(100.0, (float) $billBatch->fresh()->total_kg);
+        $this->assertSame(200.0, $this->stockRepo->currentStockForProduct($this->product->id, $this->warehouse->id, $date));
+        $this->assertSame($beforeMovements, StockMovement::query()->orderBy('id')->get()->toArray());
+        $this->assertSame(0, AdvanceReceiveMatch::where('bill_goods_received_id', $billGrn->id)->count());
 
-        // Bill batch total_kg is decremented to 0
-        $this->assertSame(0.0, (float) $billBatch->fresh()->total_kg);
-        // Stock returns to exactly 100 kg
-        $this->assertSame(100.0, $this->stockRepo->currentStockForProduct($this->product->id, $this->warehouse->id, $date));
     }
 
     public function test_partial_matching_leaves_correct_stock_and_remaining_bill_quantity(): void
@@ -259,12 +261,14 @@ class AdvanceBillLoadoutLifecycleTest extends TestCase
                 'unit' => 'kg',
             ]],
         ];
-        $this->postJson("/api/v1/purchasing/grns/{$billGrn->id}/advance-matches", $payload)->assertOk();
+        $beforeMovements = StockMovement::query()->orderBy('id')->get()->toArray();
+        $this->postJson("/api/v1/purchasing/grns/{$billGrn->id}/advance-matches", $payload)
+            ->assertUnprocessable()->assertJsonValidationErrors('inventory');
+        $this->assertSame(120.0, (float) $billBatch->fresh()->total_kg);
+        $this->assertSame(220.0, $this->stockRepo->currentStockForProduct($this->product->id, $this->warehouse->id, $date));
+        $this->assertSame($beforeMovements, StockMovement::query()->orderBy('id')->get()->toArray());
+        $this->assertSame(0, AdvanceReceiveMatch::where('bill_goods_received_id', $billGrn->id)->count());
 
-        // Bill batch total_kg becomes 20 kg
-        $this->assertSame(20.0, (float) $billBatch->fresh()->total_kg);
-        // Total stock is 120 kg (100 kg advance + 20 kg unmatched new bill goods)
-        $this->assertSame(120.0, $this->stockRepo->currentStockForProduct($this->product->id, $this->warehouse->id, $date));
     }
 
     public function test_web_receiver_deducts_already_matched_advance_quantity(): void

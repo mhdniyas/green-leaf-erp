@@ -52,13 +52,15 @@ class BalanceCalculator
 
             // Re-derive deltas only for draft/posted unaccepted transactions using the effective rule for the business date.
             // Accepted/approved/closed entries and rule-generated entries preserve their canonical snapshot deltas.
+            $settingsByRule = [];
             foreach ($transactions as $tx) {
                 if ($tx->generated_by_rule || in_array($tx->status, [TransactionStatus::Approved->value, TransactionStatus::Closed->value, 'approved', 'closed', 'reconciled'], true)) {
                     continue;
                 }
 
                 try {
-                    $setting = $this->ruleResolver->resolve((int) $shopId, (int) $tx->entry_type_id, $date);
+                    $ruleKey = $shopId.':'.$tx->entry_type_id.':'.$date;
+                    $setting = $settingsByRule[$ruleKey] ??= $this->ruleResolver->resolve((int) $shopId, (int) $tx->entry_type_id, $date);
                 } catch (\Throwable) {
                     continue;
                 }

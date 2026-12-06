@@ -400,18 +400,7 @@ class ProcessPartialSegregationAction
                 }
             }
 
-            // Calculate unconsumed available quantity on the segregated child batch
-            $deductions = (float) StockMovement::query()
-                ->where('batch_id', $lockedChild->id)
-                ->whereIn('type', [
-                    StockMovementType::Out->value,
-                    StockMovementType::Sale->value,
-                    StockMovementType::Wastage->value,
-                    StockMovementType::Adjustment->value,
-                ])
-                ->sum('quantity');
-
-            $availableOnChild = round(max(0.0, (float) $lockedChild->total_kg - $deductions), 3);
+            $availableOnChild = app(StockLedgerService::class)->batchLedgerAvailableQty($lockedChild);
 
             if ($quantityToReverse > $availableOnChild + 0.001) {
                 throw ValidationException::withMessages([

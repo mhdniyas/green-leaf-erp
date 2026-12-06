@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace Tests\Feature\Admin;
 
 use App\Models\Cashbook\LedgerEntryType;
+use App\Models\Cashbook\ShopLedgerEntrySetting;
 use App\Models\Cashbook\ShopLedgerTransaction;
+use App\Models\Cashbook\ShopSalaryBridgeSetting;
 use App\Models\Employee;
 use App\Models\EmployeeCategory;
 use App\Models\Shop;
@@ -96,6 +98,25 @@ class StaffSyncFlagTest extends TestCase
             'monthly_salary' => 20000,
             'joined_on' => '2026-01-01',
         ]);
+
+        foreach (['salary' => 'salary', 'salary_advance' => 'staff_advance'] as $paymentType => $code) {
+            $setting = ShopLedgerEntrySetting::query()->create([
+                'shop_id' => $this->shop->id,
+                'entry_type_id' => LedgerEntryType::query()->where('code', $code)->firstOrFail()->id,
+                'version' => 1,
+                'effective_from' => '2026-01-01',
+                'enabled' => true,
+                'default_funding_source' => 'sales',
+            ]);
+            ShopSalaryBridgeSetting::query()->create([
+                'shop_id' => $this->shop->id,
+                'transaction_type' => $paymentType,
+                'shop_ledger_entry_setting_id' => $setting->id,
+                'default_payment_mode' => 'sales_cash',
+                'allowed_payment_modes' => ['sales_cash', 'petty', 'company_payable'],
+                'is_enabled' => true,
+            ]);
+        }
 
         $this->advanceService = app(EmployeeAdvanceService::class);
         $this->scannerService = app(StaffSyncFlagScannerService::class);
@@ -450,9 +471,11 @@ class StaffSyncFlagTest extends TestCase
         $this->assertNotNull($flag);
         $this->assertEquals('Cashbook Category Mismatch', $flag->title);
 
-        // Fix sync updates entry type to staff_advance without duplicating transaction
-        $response = $this->actingAs($this->admin)->post(route('admin.staff.sync-flags.fix-sync', $flag));
-        $response->assertRedirect();
+        // Explicit category repair updates the mapped entry type without duplicating the transaction.
+        $response = $this->actingAs($this->admin)->postJson(route('admin.staff.sync-flags.apply-fixes', $flag), [
+            'selected_fixes' => ['fix_cashbook_category'],
+        ]);
+        $response->assertOk()->assertJsonPath('success', true);
 
         $txs = ShopLedgerTransaction::query()
             ->where('reference_type', ShopStaffPayment::class)

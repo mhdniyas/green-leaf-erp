@@ -5905,7 +5905,14 @@ class PurchaserDashboardController extends Controller
             SELECT 
                 pc.supplier_id,
                 COALESCE(SUM(pi.amount), 0) AS total_amount,
-                COALESCE(SUM(pi.discount_amount), 0) AS discount_amount,
+                COALESCE(SUM(
+                    CASE
+                        WHEN pi.status = 'cancelled' THEN 0
+                        WHEN ROUND(COALESCE(pi.discount_amount, 0) + COALESCE(vsa.vsa_discount, 0), 2) > pi.amount
+                        THEN pi.amount
+                        ELSE ROUND(COALESCE(pi.discount_amount, 0) + COALESCE(vsa.vsa_discount, 0), 2)
+                    END
+                ), 0) AS discount_amount,
                 COALESCE(SUM(pi.paid_amount), 0) AS paid_amount,
                 COALESCE(SUM(
                     CASE 

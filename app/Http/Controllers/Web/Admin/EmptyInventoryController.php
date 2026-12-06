@@ -7,14 +7,13 @@ namespace App\Http\Controllers\Web\Admin;
 use App\Http\Controllers\Controller;
 use App\Jobs\ProcessInventoryEmptyBatch;
 use App\Models\InventoryEmptyProcess;
-use App\Models\InventoryEmptyProcessItem;
 use App\Repositories\Inventory\StockMovementRepository;
+use App\Services\Inventory\LegacyStockMutationGuard;
 use App\Services\Inventory\StockAdjustmentService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
-use Illuminate\Support\Facades\DB;
 use Illuminate\View\View;
 
 class EmptyInventoryController extends Controller
@@ -35,30 +34,8 @@ class EmptyInventoryController extends Controller
     public function store(Request $request): RedirectResponse
     {
         $this->authorizeAdmin($request);
-        $request->validate(['confirmation' => ['required', 'in:EMPTY WAREHOUSE']]);
 
-        $ids = $this->productIds();
-        if ($ids->isEmpty()) {
-            return redirect()->route('admin.inventory-empty.index')->with('success', 'All inventory is already at zero stock. No products to clear.');
-        }
-
-        $process = DB::transaction(function () use ($request, $ids) {
-            abort_if(InventoryEmptyProcess::lockForUpdate()->whereIn('status', ['pending', 'running'])->exists(), 409, 'An inventory empty process is already running.');
-            $process = InventoryEmptyProcess::create(['status' => 'pending', 'total_records' => $ids->count(), 'started_by' => $request->user()->id]);
-            foreach ($ids->chunk(500) as $chunk) {
-                InventoryEmptyProcessItem::insert($chunk->map(fn ($id) => ['process_id' => $process->id, 'product_id' => $id, 'status' => 'pending', 'created_at' => now(), 'updated_at' => now()])->all());
-            }
-
-            return $process;
-        });
-        if (! app()->runningUnitTests() && config('queue.default') === 'sync') {
-            // On sync queue web requests, redirect immediately to allow the browser AJAX step loop
-            // to process items in short chunks without blocking PHP-FPM.
-        } else {
-            ProcessInventoryEmptyBatch::dispatch($process->id);
-        }
-
-        return redirect()->route('admin.inventory-empty.index', ['process' => $process->id]);
+        LegacyStockMutationGuard::reject();
     }
 
     public function progress(Request $request, InventoryEmptyProcess $process): JsonResponse
@@ -127,23 +104,8 @@ class EmptyInventoryController extends Controller
     public function retry(Request $request, InventoryEmptyProcess $process): RedirectResponse
     {
         $this->authorizeAdmin($request);
-        abort_unless(in_array($process->status, ['completed_with_errors', 'failed', 'cancelled'], true), 422);
-        $count = $process->items()->whereIn('status', ['failed', 'pending'])->update(['status' => 'pending', 'error_message' => null]);
-        $successfulCount = $process->items()->where('status', 'success')->count();
-        $process->update([
-            'status' => 'pending',
-            'processed_records' => $successfulCount,
-            'failed_records' => 0,
-            'completed_at' => null,
-            'error_message' => null,
-        ]);
-        if (! app()->runningUnitTests() && config('queue.default') === 'sync') {
-            // Let the step loop advance on sync web requests
-        } else {
-            ProcessInventoryEmptyBatch::dispatch($process->id);
-        }
 
-        return back()->with('success', 'Process restarted.');
+        LegacyStockMutationGuard::reject();
     }
 
     private function productIds(): Collection

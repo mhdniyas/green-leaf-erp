@@ -276,6 +276,8 @@ class CashbookActionCenterPhaseD2Test extends TestCase
     {
         return PurchaseInvoice::factory()->for($supplier)->create([
             'supplier_id' => $supplier->id,
+            'status' => 'pending',
+            'created_at' => '2026-08-22 09:00:00',
             'invoice_number' => $number,
             'amount' => $amount,
             'discount_amount' => 0.00,

@@ -22,6 +22,7 @@ use App\Models\ShopInvoicePaymentRequest;
 use App\Models\Supplier;
 use App\Models\User;
 use App\Services\Cashbook\CompanyPaymentReconciliationService;
+use Database\Seeders\Cashbook\LedgerEntryTypeSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -51,6 +52,7 @@ class CashbookReconciliationPhase1Test extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
+        $this->seed(LedgerEntryTypeSeeder::class);
 
         $this->admin = User::factory()->create();
         Role::firstOrCreate(['name' => 'admin']);

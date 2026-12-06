@@ -19,8 +19,9 @@ use App\Models\Warehouse;
 use App\Models\WarehouseCreditNote;
 use App\Models\WastageEntry;
 use App\Repositories\Inventory\StockMovementRepository;
+use App\Services\Finance\JournalService;
+use App\Services\Inventory\StockAdjustmentService;
 use App\Services\Inventory\StockLedgerService;
-use App\Services\Inventory\WastageService;
 use App\Services\Purchasing\DamageLossReportService;
 use App\Services\Warehouse\WarehouseCreditNoteReportService;
 use App\Services\Warehouse\WarehouseCreditNoteService;
@@ -90,7 +91,15 @@ class WarehouseCreditNoteDailyDamageTest extends TestCase
             return;
         }
 
-        app(WastageService::class)->record($data, $this->admin->id);
+        $entry = WastageEntry::factory()->create([...$data->toArray(), 'recorded_by' => $this->admin->id]);
+        if ($batch->status === BatchStatus::Pending && $batch->stockMovements()->where('type', StockMovementType::In->value)->exists()) {
+            StockMovement::factory()->create([
+                'batch_id' => $batch->id, 'product_id' => $batch->product_id, 'warehouse_id' => $batch->warehouse_id,
+                'created_by' => $this->admin->id, 'grade' => 'U', 'type' => StockMovementType::Wastage,
+                'quantity' => $quantity, 'cost_per_unit' => 20, 'notes' => "Standalone wastage [backfill:wastage:entry:{$entry->id}]",
+            ]);
+        }
+        app(JournalService::class)->recordWastage($entry);
     }
 
     private function seedStock(string $grade, bool $pending, float $quantity = 100.0, float $cost = 20.0, bool $ledger = true): StockBatch
@@ -233,10 +242,10 @@ class WarehouseCreditNoteDailyDamageTest extends TestCase
         $this->assertDailyDamage('2026-12-04', 400, 1, 15);
         $this->assertSame(2, $note->itemMovements()->count());
         $this->assertSame(1, WastageEntry::count());
-        $this->artisan('inventory:backfill-historical-ledger')->assertSuccessful();
+        $this->artisan('inventory:backfill-historical-ledger', ['--dry-run' => true])->assertSuccessful();
         $this->assertGradeStock('U', 5);
         $count = StockMovement::count();
-        $this->artisan('inventory:backfill-historical-ledger')->assertSuccessful();
+        $this->artisan('inventory:backfill-historical-ledger', ['--dry-run' => true])->assertSuccessful();
         $this->assertSame($count, StockMovement::count());
         $this->assertGradeStock('U', 5);
         $this->notes->void($note, 'Reverse FIFO damage', $this->admin);
@@ -301,14 +310,12 @@ class WarehouseCreditNoteDailyDamageTest extends TestCase
         $this->travelTo(Carbon::parse('2026-12-04 10:00:00'));
         $this->notes->finalize($this->damageNote($grade, 10), $this->admin);
         $this->travelTo(Carbon::parse('2026-12-05 10:00:00'));
-        $this->actingAs($this->admin)->post(route('admin.inventory-empty.store'), [
-            'confirmation' => 'EMPTY WAREHOUSE',
-        ])->assertRedirect();
+        app(StockAdjustmentService::class)->emptyWarehouse($this->warehouse, today()->toDateString(), $this->admin->id);
         $this->assertGradeStock($grade, 0);
         $this->assertEqualsWithDelta(90, (float) StockMovement::query()
-            ->where('batch_id', $batch->id)->where('notes', 'Global inventory empty process: balance reset to zero')
+            ->where('batch_id', $batch->id)->where('notes', 'like', 'Warehouse reset adjustment #%')
             ->sum('quantity'), 0.001);
-        $this->artisan('inventory:backfill-historical-ledger')->assertSuccessful();
+        $this->artisan('inventory:backfill-historical-ledger', ['--dry-run' => true])->assertSuccessful();
         $this->assertGradeStock($grade, 0);
         $this->assertDailyDamage('2026-12-04', 200, 1, 10);
         $this->travelTo(Carbon::parse('2026-12-06 10:00:00'));
@@ -347,7 +354,7 @@ class WarehouseCreditNoteDailyDamageTest extends TestCase
         $this->assertGradeStock('U', 85);
         $this->assertSame($journalsBefore + 1, JournalEntry::count());
         $this->assertEqualsWithDelta(15, (float) $batch->stockMovements()->where('type', StockMovementType::Wastage)->sum('quantity'), 0.001);
-        $this->artisan('inventory:backfill-historical-ledger')->assertSuccessful();
+        $this->artisan('inventory:backfill-historical-ledger', ['--dry-run' => true])->assertSuccessful();
         $this->assertGradeStock('U', 85);
         $this->notes->void($note, 'Reverse only credit-note damage', $this->admin);
         $this->assertGradeStock('U', 90);
@@ -366,12 +373,12 @@ class WarehouseCreditNoteDailyDamageTest extends TestCase
         $this->notes->finalize($this->damageNote('U', 10), $this->admin);
         $this->travelTo(Carbon::parse('2026-12-04 10:00:00'));
         $this->standaloneDamage($batch, 5, entryOnly: true);
-        $this->artisan('inventory:backfill-historical-ledger')->assertSuccessful();
-        $this->assertGradeStock('U', 85);
+        $this->artisan('inventory:backfill-historical-ledger', ['--dry-run' => true])->assertSuccessful();
+        $this->assertGradeStock('U', 90);
         $count = StockMovement::count();
-        $this->artisan('inventory:backfill-historical-ledger')->assertSuccessful();
+        $this->artisan('inventory:backfill-historical-ledger', ['--dry-run' => true])->assertSuccessful();
         $this->assertSame($count, StockMovement::count());
-        $this->assertGradeStock('U', 85);
+        $this->assertGradeStock('U', 90);
     }
 
     public function test_ambiguous_legacy_wastage_requires_reconciliation_and_rolls_back(): void

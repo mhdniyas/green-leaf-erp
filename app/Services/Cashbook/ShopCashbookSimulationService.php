@@ -119,11 +119,13 @@ class ShopCashbookSimulationService
             $fundingSource = FundingSource::tryFrom($fundingSourceStr) ?? FundingSource::Sales;
 
             $effect = $this->effectResolver->resolve($direction, $fundingSource, $amount, $setting);
+            $isDirectBankCollection = $isIncome && $setting->isDirectBankCollection() && $setting->companyAccount?->account_type === 'bank';
+            $settlementDelta = $isDirectBankCollection ? 0.0 : $effect->settlementDelta;
 
             if ($isIncome) {
                 $totalSales += $amount;
 
-                if ($setting->isDirectBankCollection()) {
+                if ($isDirectBankCollection) {
                     $accId = (int) ($setting->company_account_id ?: $setting->companyAccount?->id);
                     $accName = $setting->companyAccount?->name ?? 'Bank';
                     $directCompanyBankTotal += $amount;
@@ -150,7 +152,7 @@ class ShopCashbookSimulationService
             }
 
             $plImpact += $effect->plDelta;
-            $netSettlementDelta += $effect->settlementDelta;
+            $netSettlementDelta += $settlementDelta;
             $netPettyDelta += $effect->pettyDelta;
 
             $itemDetails[$settingId] = [
@@ -161,7 +163,7 @@ class ShopCashbookSimulationService
                 'funding_source' => $fundingSourceStr,
                 'company_account' => $setting->companyAccount?->name,
                 'pl_delta' => $effect->plDelta,
-                'settlement_delta' => $effect->settlementDelta,
+                'settlement_delta' => $settlementDelta,
                 'petty_delta' => $effect->pettyDelta,
             ];
         }

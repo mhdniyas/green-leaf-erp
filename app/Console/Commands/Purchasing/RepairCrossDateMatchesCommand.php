@@ -8,6 +8,7 @@ use App\Models\AdvanceReceiveMatch;
 use App\Models\BillReconciliation;
 use App\Models\BillReconciliationLine;
 use App\Models\StockBatch;
+use App\Services\Inventory\LegacyStockMutationGuard;
 use Illuminate\Console\Command;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
@@ -37,6 +38,12 @@ class RepairCrossDateMatchesCommand extends Command
 
     public function handle(): int
     {
+        if ((bool) $this->option('apply') && ! (bool) $this->option('dry-run')) {
+            $this->error(LegacyStockMutationGuard::MESSAGE);
+
+            return self::FAILURE;
+        }
+
         $isApply = (bool) $this->option('apply');
         $isDryRun = (bool) $this->option('dry-run') || ! $isApply;
 

@@ -15,6 +15,7 @@ use App\Models\StockMovement;
 use App\Models\User;
 use App\Models\Warehouse;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Carbon;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
@@ -34,6 +35,7 @@ class StockPageOptimizationTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
+        $this->travelTo(Carbon::parse('2026-12-01 12:00:00'));
 
         Permission::firstOrCreate(['name' => 'inventory.product.view', 'guard_name' => 'web']);
         Permission::firstOrCreate(['name' => 'inventory.stock.adjust', 'guard_name' => 'web']);
@@ -75,7 +77,7 @@ class StockPageOptimizationTest extends TestCase
             'total_kg' => 42.5,
         ]);
 
-        StockMovement::create([
+        StockMovement::forceCreate([
             'product_id' => $product->id,
             'warehouse_id' => $this->warehouseA->id,
             'batch_id' => $batch->id,
@@ -135,7 +137,7 @@ class StockPageOptimizationTest extends TestCase
             'total_kg' => 15.0,
         ]);
 
-        StockMovement::create([
+        StockMovement::forceCreate([
             'product_id' => $product->id,
             'warehouse_id' => $this->warehouseA->id,
             'batch_id' => $batch->id,
@@ -205,7 +207,7 @@ class StockPageOptimizationTest extends TestCase
             'total_kg' => 50.0,
         ]);
 
-        StockMovement::create([
+        StockMovement::forceCreate([
             'product_id' => $positiveProduct->id,
             'warehouse_id' => $this->warehouseA->id,
             'batch_id' => $batch->id,
@@ -216,7 +218,7 @@ class StockPageOptimizationTest extends TestCase
             'created_by' => $this->admin->id,
             'created_at' => '2026-12-01 08:00:00',
         ]);
-        StockMovement::create([
+        StockMovement::forceCreate([
             'product_id' => $negativeProduct->id,
             'warehouse_id' => $this->warehouseA->id,
             'batch_id' => $batch->id,
@@ -227,7 +229,7 @@ class StockPageOptimizationTest extends TestCase
             'created_by' => $this->admin->id,
             'created_at' => '2026-12-01 08:00:00',
         ]);
-        StockMovement::create([
+        StockMovement::forceCreate([
             'product_id' => $offsettingProduct->id,
             'warehouse_id' => $this->warehouseA->id,
             'batch_id' => $batch->id,
@@ -238,7 +240,7 @@ class StockPageOptimizationTest extends TestCase
             'created_by' => $this->admin->id,
             'created_at' => '2026-12-01 08:00:00',
         ]);
-        StockMovement::create([
+        StockMovement::forceCreate([
             'product_id' => $offsettingProduct->id,
             'warehouse_id' => $this->warehouseA->id,
             'batch_id' => $batch->id,

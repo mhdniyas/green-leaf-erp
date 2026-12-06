@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace Tests\Feature\Admin;
 
+use App\Exceptions\DatabaseRestoreException;
 use App\Models\User;
 use App\Services\Backup\DatabaseBackupService;
+use App\Services\Backup\DatabaseRestoreService;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
@@ -58,6 +60,25 @@ class DatabaseRestoreTest extends TestCase
         @unlink(storage_path('app/backups/.restore.lock'));
 
         parent::tearDown();
+    }
+
+    public function test_failed_restore_preserves_runtime_limits_even_before_validation_completes(): void
+    {
+        $originalTimeout = ini_get('max_execution_time');
+        $memoryLimit = ini_get('memory_limit');
+        set_time_limit(0);
+        try {
+            try {
+                app(DatabaseRestoreService::class)->restore('/missing.sql', 'WRONG PHRASE');
+                $this->fail('Invalid confirmation must prevent restoration.');
+            } catch (DatabaseRestoreException $exception) {
+                $this->assertStringContainsString('Invalid confirmation phrase', $exception->getMessage());
+            }
+            $this->assertSame('0', ini_get('max_execution_time'));
+            $this->assertSame($memoryLimit, ini_get('memory_limit'));
+        } finally {
+            set_time_limit((int) $originalTimeout);
+        }
     }
 
     public function test_unauthorized_users_cannot_access_restore_functionality(): void
@@ -245,6 +266,8 @@ class DatabaseRestoreTest extends TestCase
         $zip->close();
 
         $uploadedZip = new UploadedFile($zipPath, 'greenleaf-erp-backup-2026.zip', 'application/zip', null, true);
+        $originalTimeout = ini_get('max_execution_time');
+        $originalMemory = ini_get('memory_limit');
 
         $response = $this->actingAs($this->admin)
             ->post(route('admin.backup.restore'), [
@@ -254,6 +277,8 @@ class DatabaseRestoreTest extends TestCase
 
         $response->assertRedirect();
         $response->assertSessionHas('success');
+        $this->assertSame($originalTimeout, ini_get('max_execution_time'));
+        $this->assertSame($originalMemory, ini_get('memory_limit'));
 
         // Verify the database now contains the restored table and rows
         $this->assertTrue(Schema::hasTable('test_spatie_items'));

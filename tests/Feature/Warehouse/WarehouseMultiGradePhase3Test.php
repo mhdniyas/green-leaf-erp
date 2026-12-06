@@ -40,10 +40,12 @@ use App\Services\Requisition\MultiGradeOrderGate;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
+use Tests\Feature\Inventory\AssertsRetiredStockWrites;
 use Tests\TestCase;
 
 class WarehouseMultiGradePhase3Test extends TestCase
 {
+    use AssertsRetiredStockWrites;
     use RefreshDatabase;
 
     private User $receiver;
@@ -258,11 +260,15 @@ class WarehouseMultiGradePhase3Test extends TestCase
         $batch->refresh();
         $this->assertSame(BatchStatus::Sorted, $batch->status);
 
-        $movements = StockMovement::where('batch_id', $batch->id)->get();
-        $this->assertCount(1, $movements);
-        $this->assertSame('A', $movements->first()->grade->value);
-        $this->assertSame(100.0, (float) $movements->first()->quantity);
-        $this->assertSame(StockMovementType::In, $movements->first()->type);
+        $movements = StockMovement::where('batch_id', $batch->id)->orderBy('id')->get();
+        $this->assertCount(3, $movements);
+        $this->assertSame(
+            [StockMovementType::In, StockMovementType::Out, StockMovementType::In],
+            $movements->pluck('type')->all(),
+        );
+        $this->assertSame(['A', 'A', 'A'], $movements->pluck('grade')->map(fn (ProductGrade $grade): string => $grade->value)->all());
+        $this->assertSame([100.0, 100.0, 100.0], $movements->pluck('quantity')->map(fn (string $quantity): float => (float) $quantity)->all());
+        $this->assertSame(100.0, $this->stockLedgerService->availableSortedStockForProduct($this->product->id, $this->warehouse->id, ProductGrade::GradeA));
     }
 
     public function test_03_current_grade_a_stock_ledger_calculations(): void
@@ -633,11 +639,15 @@ class WarehouseMultiGradePhase3Test extends TestCase
 
         app(ProcessBatchSortingAction::class)->execute($batch, $sortingData, (int) $this->receiver->id);
 
-        $sellableQty = (float) StockMovement::where('batch_id', $batch->id)
-            ->where('type', StockMovementType::In->value)
-            ->sum('quantity');
+        $movements = StockMovement::where('batch_id', $batch->id)->get();
+        $sellableQty = (float) $movements->where('type', StockMovementType::In)->sum('quantity')
+            - (float) $movements->where('type', StockMovementType::Out)->sum('quantity');
         $damageQty = (float) WastageEntry::where('batch_id', $batch->id)->sum('quantity');
 
+        $this->assertCount(4, $movements);
+        $this->assertSame(50.0, (float) $movements->where('type', StockMovementType::Out)->sum('quantity'));
+        $this->assertSame(20.0, $this->stockLedgerService->availableSortedStockForProduct($this->product->id, $this->warehouse->id, ProductGrade::GradeA));
+        $this->assertSame(25.0, $this->stockLedgerService->availableSortedStockForProduct($this->product->id, $this->warehouse->id, ProductGrade::GradeB));
         $this->assertSame(45.0, $sellableQty);
         $this->assertSame(5.0, $damageQty);
         $this->assertSame(50.0, $sellableQty + $damageQty);
@@ -707,14 +717,21 @@ class WarehouseMultiGradePhase3Test extends TestCase
         $action = app(ProcessBatchSortingAction::class);
         $action->execute($batch, $sortingData, (int) $this->receiver->id);
 
-        $initialMovementCount = StockMovement::where('batch_id', $batch->id)->count();
-        $this->assertSame(1, $initialMovementCount);
+        $initialMovements = StockMovement::where('batch_id', $batch->id)->orderBy('id')->get()
+            ->map(fn (StockMovement $movement): array => $movement->getRawOriginal())->all();
+        $this->assertCount(3, $initialMovements);
+        $this->assertSame(50.0, $this->stockLedgerService->availableSortedStockForProduct($this->product->id, $this->warehouse->id, ProductGrade::GradeA));
 
         // Retry sorting must throw exception
         $this->expectException(BatchAlreadySortedException::class);
-        $action->execute($batch, $sortingData, (int) $this->receiver->id);
-
-        $this->assertSame(1, StockMovement::where('batch_id', $batch->id)->count());
+        try {
+            $action->execute($batch, $sortingData, (int) $this->receiver->id);
+        } finally {
+            $retryMovements = StockMovement::where('batch_id', $batch->id)->orderBy('id')->get()
+                ->map(fn (StockMovement $movement): array => $movement->getRawOriginal())->all();
+            $this->assertSame($initialMovements, $retryMovements);
+            $this->assertSame(50.0, $this->stockLedgerService->availableSortedStockForProduct($this->product->id, $this->warehouse->id, ProductGrade::GradeA));
+        }
     }
 
     public function test_14_confirmation_retry_is_idempotent_no_duplicate_stock(): void
@@ -1009,7 +1026,7 @@ class WarehouseMultiGradePhase3Test extends TestCase
         $action->submit($order, [$itemB->id => 3.0], (int) $this->admin->id, 'Grade B shortage of 2kg');
 
         // Approve delivery review with add_back in parameter 4 (itemInventoryActions)
-        $action->approve(
+        $this->assertRetiredStockAction(fn () => $action->approve(
             $order->fresh(),
             [$itemB->id => 3.0],
             [],
@@ -1018,19 +1035,8 @@ class WarehouseMultiGradePhase3Test extends TestCase
             [],
             (int) $this->admin->id,
             'Approved shortage returned to inventory',
-        );
+        ));
 
-        // SaleReversal must be Grade B
-        $reversal = StockMovement::where('type', StockMovementType::SaleReversal->value)
-            ->where('shop_order_item_id', $itemB->id)
-            ->first();
-        $this->assertNotNull($reversal);
-        $this->assertSame('B', $reversal->grade->value);
-        $this->assertSame(2.0, (float) $reversal->quantity);
-
-        // Stock balances: Grade A untouched at 50.0, Grade B is 27.0 (25 + 2)
-        $this->assertSame(50.0, $this->stockLedgerService->availableSortedStockForProduct($this->product->id, null, ProductGrade::GradeA));
-        $this->assertSame(27.0, $this->stockLedgerService->availableSortedStockForProduct($this->product->id, null, ProductGrade::GradeB));
     }
 
     public function test_19_grade_specific_delivery_review_wastage_records_correct_grade(): void
@@ -1093,7 +1099,7 @@ class WarehouseMultiGradePhase3Test extends TestCase
         $action = app(ResolveDeliveryReviewAction::class);
         $action->submit($order, [$itemB->id => 4.0], (int) $this->admin->id, 'Transit damage 1kg');
 
-        $action->approve(
+        $this->assertRetiredStockAction(fn () => $action->approve(
             $order->fresh(),
             [$itemB->id => 4.0],
             [],
@@ -1102,12 +1108,8 @@ class WarehouseMultiGradePhase3Test extends TestCase
             [$itemB->id => 'Crushed in van'],
             (int) $this->admin->id,
             'Approved as wastage',
-        );
+        ));
 
-        $wastage = WastageEntry::where('notes', 'like', "%Order: {$order->order_number}; Item: {$itemB->id}%")->first();
-        $this->assertNotNull($wastage);
-        $this->assertSame('B', is_object($wastage->grade) ? $wastage->grade->value : (string) $wastage->grade);
-        $this->assertSame(1.0, (float) $wastage->quantity);
     }
 
     public function test_20_excess_delivery_consumes_correct_grade(): void
@@ -1160,7 +1162,7 @@ class WarehouseMultiGradePhase3Test extends TestCase
         $action = app(ResolveDeliveryReviewAction::class);
         $action->submit($order, [$itemB->id => 8.0], (int) $this->admin->id, 'Received 8kg instead of 5kg');
 
-        $action->approve(
+        $this->assertRetiredStockAction(fn () => $action->approve(
             $order->fresh(),
             [$itemB->id => 8.0],
             [],
@@ -1169,17 +1171,8 @@ class WarehouseMultiGradePhase3Test extends TestCase
             [],
             (int) $this->admin->id,
             'Approved extra 3kg deducted from inventory',
-        );
+        ));
 
-        // Grade B stock reduced by 3 kg (from 30 to 27)
-        $this->assertSame(27.0, $this->stockLedgerService->availableSortedStockForProduct($this->product->id, null, ProductGrade::GradeB));
-        // Grade A stock remains 50.0
-        $this->assertSame(50.0, $this->stockLedgerService->availableSortedStockForProduct($this->product->id, null, ProductGrade::GradeA));
-
-        $excessMovement = StockMovement::where('notes', 'like', "Delivery excess approved - Order: {$order->order_number}; Item: {$itemB->id}%")->first();
-        $this->assertNotNull($excessMovement);
-        $this->assertSame('B', $excessMovement->grade->value);
-        $this->assertSame(3.0, (float) $excessMovement->quantity);
     }
 
     public function test_21_api_loadout_deducts_correct_grade_stock(): void

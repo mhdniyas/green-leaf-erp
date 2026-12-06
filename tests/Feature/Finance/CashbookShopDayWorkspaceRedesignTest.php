@@ -164,25 +164,30 @@ class CashbookShopDayWorkspaceRedesignTest extends TestCase
     public function test_1_and_2_url_without_date_and_with_date_query_load_correct_business_date(): void
     {
         // 1. URL without date
-        $responseNoDate = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', [
+        $responseNoDate = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', [
             'shop' => $this->casioProfile->slug,
         ]));
         $responseNoDate->assertOk()
-            ->assertViewIs('admin.cashbook.shops.show');
+            ->assertViewIs('admin.cashbook.shops.overview');
 
         // 2. URL with specific date query
         $date = '2026-08-22';
-        $responseWithDate = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', [
+        $responseWithDate = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', [
             'shop' => $this->casioProfile->slug,
             'date' => $date,
         ]));
         $responseWithDate->assertOk()
             ->assertSee('22 Aug 2026')
             ->assertSee('Casio')
-            ->assertSee('Shop Position');
+            ->assertSee('Current Position');
+        $this->assertSame($date, $responseWithDate->viewData('businessDate'));
+        $this->assertSame('day', $responseWithDate->viewData('periodMode'));
+        $this->assertSame($date, $responseWithDate->viewData('periodStart'));
+        $this->assertSame($date, $responseWithDate->viewData('periodEnd'));
+        $this->assertSame('month', $responseNoDate->viewData('periodMode'));
     }
 
-    public function test_3_4_5_6_calendar_retains_slug_navigates_months_and_marks_activity(): void
+    public function test_period_navigation_retains_shop_and_exposes_activity_for_selected_day(): void
     {
         $date = '2026-08-22';
 
@@ -196,7 +201,7 @@ class CashbookShopDayWorkspaceRedesignTest extends TestCase
             'entered_by' => $this->admin->id,
         ]);
 
-        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', [
+        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', [
             'shop' => $this->casioProfile->slug,
             'date' => $date,
             'month' => '2026-08',
@@ -204,12 +209,17 @@ class CashbookShopDayWorkspaceRedesignTest extends TestCase
 
         $response->assertOk()
             ->assertSee('August 2026')
-            ->assertSee(route('admin.cashbook.shop.show', ['shop' => $this->casioProfile->slug, 'month' => '2026-07', 'date' => $date]))
-            ->assertSee(route('admin.cashbook.shop.show', ['shop' => $this->casioProfile->slug, 'month' => '2026-09', 'date' => $date]))
-            ->assertSee(route('admin.cashbook.shop.show', ['shop' => $this->casioProfile->slug, 'date' => '2026-08-22']));
+            ->assertSee(route('admin.cashbook.shop.overview', ['shop' => $this->casioProfile->slug, 'month' => '2026-07', 'period_mode' => 'month']))
+            ->assertSee(route('admin.cashbook.shop.overview', ['shop' => $this->casioProfile->slug, 'month' => '2026-09', 'period_mode' => 'month']))
+            ->assertSee('id="day_picker"', false)
+            ->assertSee('value="'.$date.'"', false);
+        $this->assertContains($date, $response->viewData('activeDatesInMonth'));
+        $day = collect($response->viewData('monthlyData')['days'])->sole();
+        $this->assertSame($date, $day['business_date']);
+        $this->assertSame(5000.0, $day['total_collection']);
     }
 
-    public function test_7_8_9_10_shop_position_and_settlement_summary_reconcile_and_emphasize_still_to_settle(): void
+    public function test_current_position_preserves_daily_settlement_and_cash_deductions(): void
     {
         $date = '2026-08-22';
 
@@ -245,24 +255,27 @@ class CashbookShopDayWorkspaceRedesignTest extends TestCase
         ]);
         $this->dailyLedgerService->approveEntry($txRent['transaction'], $this->admin->id);
 
-        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', [
+        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', [
             'shop' => $this->casioProfile->slug,
             'date' => $date,
         ]));
 
         $response->assertOk()
-            ->assertSee('Shop Position')
-            ->assertSee('Net Company Receivable')
-            ->assertSee('₹23,000.00') // Gross ₹25,000 - ₹2,000 deduction = ₹23,000
-            ->assertSee('Still To Settle')
-            ->assertSee('Settlement Summary')
-            ->assertSee('Less: Used From Collection')
-            ->assertSee('-₹2,000.00')
-            ->assertSee('Breakdown of Still to Settle')
-            ->assertSee('₹13,000.00'); // Cash with shop (15000 - 2000 rent)
+            ->assertSee('Shop Summary')
+            ->assertSee('Current Position')
+            ->assertSee('Company Payable &amp; Settlement', false)
+            ->assertSee('Balance After Allocation')
+            ->assertSee('₹23,000.00')
+            ->assertSee('₹2,000.00');
+        $settlement = $response->viewData('dailySettlement');
+        $this->assertSame(25000.0, $settlement['gross_sales']);
+        $this->assertSame(2000.0, $settlement['total_deductions']);
+        $this->assertSame(23000.0, $settlement['settlement_summary']['expected_payable']);
+        $this->assertSame(13000.0, $settlement['company_receipt_status']['cash_still_with_shop']);
+        $this->assertSame(23000.0, $settlement['settlement_summary']['outstanding_to_settle']);
     }
 
-    public function test_11_12_13_14_approval_and_verification_controls_and_explanations(): void
+    public function test_operations_preserve_collection_acceptance_verification_and_receipt_states(): void
     {
         $date = '2026-08-22';
 
@@ -300,35 +313,48 @@ class CashbookShopDayWorkspaceRedesignTest extends TestCase
         $stmt3 = CompanyAccountStatementEntry::where('source_id', $tx3['transaction']->id)->firstOrFail();
         $this->reconciliationService->verifyPendingShopCollection($stmt3, $this->admin->id);
 
-        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', [
+        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', [
             'shop' => $this->casioProfile->slug,
             'date' => $date,
         ]));
 
         $response->assertOk()
-            ->assertSee('Review Collections (1)')
-            ->assertSee('Approve for receipt tracking')
-            ->assertSee('Does NOT mark money as received', false)
-            ->assertSee('Confirm Company Receipt (1)')
-            ->assertSee('Confirm received')
-            ->assertSee('Received Collections (1)')
-            ->assertSee('RECEIVED');
+            ->assertSee('Operations')
+            ->assertSee('Verified Payments Received')
+            ->assertSee('Open Payments')
+            ->assertSee(route('admin.cashbook.shop.history.payments', ['shop' => $this->casioProfile->slug, 'month' => '2026-08']));
+        $collections = collect($response->viewData('dailySettlement')['collections'])->keyBy('id');
+        $this->assertCount(3, $collections);
+        $this->assertTrue($collections[$tx1['transaction']->id]['can_accept']);
+        $this->assertFalse($collections[$tx1['transaction']->id]['can_verify']);
+        $this->assertFalse($collections[$tx1['transaction']->id]['is_received']);
+        $this->assertFalse($collections[$tx2['transaction']->id]['can_accept']);
+        $this->assertTrue($collections[$tx2['transaction']->id]['can_verify']);
+        $this->assertFalse($collections[$tx2['transaction']->id]['is_received']);
+        $this->assertFalse($collections[$tx3['transaction']->id]['can_accept']);
+        $this->assertFalse($collections[$tx3['transaction']->id]['can_verify']);
+        $this->assertTrue($collections[$tx3['transaction']->id]['is_received']);
+        $this->assertSame(5000.0, $response->viewData('dailySettlement')['company_receipt_status']['verified_received']);
     }
 
-    public function test_15_adjustment_details_modal_and_add_drawer(): void
+    public function test_adjustment_modal_submits_selected_business_date_and_links_history(): void
     {
         $date = '2026-08-22';
 
-        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', [
+        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', [
             'shop' => $this->casioProfile->slug,
             'date' => $date,
         ]));
 
         $response->assertOk()
             ->assertSee('Adjustments')
-            ->assertSee('View details')
-            ->assertSee('Add adjustment')
-            ->assertSee('Settlement Adjustments Details');
+            ->assertSee('+ Make Adjustment')
+            ->assertSee('Add Settlement Adjustment')
+            ->assertSee('Record Adjustment')
+            ->assertSee(route('admin.cashbook.shop.history.adjustments', $this->casioProfile->slug))
+            ->assertSee('action="'.route('admin.cashbook.shop.day.adjustments.store', $this->casioProfile->slug).'"', false)
+            ->assertSee('name="business_date" value="'.$date.'"', false)
+            ->assertSee('showAddAdjustmentModal = true', false);
     }
 
     public function test_16_17_18_existing_post_routes_and_permissions_are_preserved(): void
@@ -429,30 +455,33 @@ class CashbookShopDayWorkspaceRedesignTest extends TestCase
         ]);
         $this->dailyLedgerService->approveEntry($txCash['transaction'], $this->admin->id);
 
-        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', [
+        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', [
             'shop' => $this->casioProfile->slug,
             'date' => $date,
         ]));
 
         $response->assertOk();
 
-        // 2 & 3. Card displays real account name and has enabled checkbox
         $response->assertSee('Kotak Bank Main');
         $response->assertDontSee('Configured Company Account');
-
-        // 4 & 5. CP and Paytm display Destination account not configured
-        $response->assertSee('Destination account not configured');
-
-        // 6. Cash displays Currently with shop and Setup required
-        $response->assertSee('Currently with shop');
-        $response->assertSee('Setup required');
-
-        // 7. Verification form contains enabled checkbox for Card and disabled checkboxes for CP, Paytm, Cash
-        $this->assertTrue($txCard['transaction']->fresh()->status === 'approved');
-        $response->assertSee('value="'.$txCard['transaction']->id.'"', false);
-        $response->assertSee('Kotak Bank Main');
-        $response->assertSee('Setup required');
-        $response->assertSee('Currently with shop');
+        $collections = collect($response->viewData('dailySettlement')['collections'])->keyBy('id');
+        $this->assertCount(4, $collections);
+        $configured = $collections[$txCard['transaction']->id];
+        $this->assertSame($this->kotakBank->id, $configured['destination_account_id']);
+        $this->assertSame('Kotak Bank Main', $configured['destination_account_name']);
+        $this->assertSame('configured', $configured['account_mapping_status']);
+        $this->assertTrue($configured['can_verify']);
+        foreach ([$txCp, $txPaytm, $txCash] as $unconfigured) {
+            $collection = $collections[$unconfigured['transaction']->id];
+            $this->assertFalse($collection['has_account_mapping']);
+            $this->assertFalse($collection['can_verify']);
+            $this->assertNull($collection['destination_account_id']);
+            $this->assertSame('Destination account not configured', $collection['verification_block_reason']);
+        }
+        $cash = $collections[$txCash['transaction']->id];
+        $this->assertTrue($cash['is_cash']);
+        $this->assertSame('CASH WITH SHOP', $cash['status']);
+        $this->assertSame('📍 Casio Shop', $cash['location_name']);
 
         // 9. Batch verification rejects manually submitted unconfigured ID (Paytm)
         $verifyUnconfigured = $this->actingAs($this->admin)->post(route('admin.cashbook.shop.day.verify-selected', [
@@ -514,15 +543,20 @@ class CashbookShopDayWorkspaceRedesignTest extends TestCase
         $this->assertEquals(19642.00, $this->kotakBank->fresh()->current_balance);
         $this->assertSame(1, CompanyAccountStatementEntry::where('source_id', $txCard['transaction']->id)->count());
 
-        // Repeated verification fails
+        // Retrying a verified entry succeeds without posting its amount again.
         $repeatVerify = $this->actingAs($this->admin)->post(route('admin.cashbook.shop.day.verify-selected', [
             'shop' => $this->casioProfile->slug,
         ]), [
             'business_date' => $date,
             'transaction_ids' => [$txCard['transaction']->id],
         ]);
-        $repeatVerify->assertSessionHas('error');
-        $this->assertStringContainsString('already been verified', session('error'));
+        $repeatVerify->assertRedirect(route('admin.cashbook.shop.show', [
+            'shop' => $this->casioProfile->slug,
+            'date' => $date,
+        ]));
+        $repeatVerify->assertSessionHas('success');
+        $repeatVerify->assertSessionHasNoErrors();
+        $this->assertEquals(19642.00, $this->kotakBank->fresh()->current_balance);
         $this->assertSame(1, CompanyAccountStatementEntry::where('source_id', $txCard['transaction']->id)->count());
     }
 }

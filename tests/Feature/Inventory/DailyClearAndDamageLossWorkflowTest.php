@@ -26,6 +26,7 @@ use Tests\TestCase;
 
 class DailyClearAndDamageLossWorkflowTest extends TestCase
 {
+    use AssertsRetiredStockWrites;
     use RefreshDatabase;
 
     private User $user;
@@ -81,6 +82,7 @@ class DailyClearAndDamageLossWorkflowTest extends TestCase
         ]);
 
         $date = '2026-10-28';
+        $this->travelTo(Carbon::parse($date.' 12:00:00'));
 
         // 1. Establish stock in Grade A (30 kg), Grade B (20 kg), and Grade U (40 kg)
         $batchA = $this->createBatchWithStock($tomato, 30.0, ProductGrade::GradeA, 25.0, $date);
@@ -119,7 +121,7 @@ class DailyClearAndDamageLossWorkflowTest extends TestCase
         $this->assertSame(90.0, $this->stockMovementRepository->currentStockForProduct($tomato->id, $this->warehouse->id, $date));
 
         // 3. Execute Daily Clear on Grade B: 20 kg closing -> 5 kg wastage, 15 kg carryover
-        $response = $this->post(route('inventory.daily-close.store'), [
+        $this->assertRetiredStockRequest(fn () => $this->post(route('inventory.daily-close.store'), [
             'date' => $date,
             'lines' => [
                 [
@@ -132,37 +134,8 @@ class DailyClearAndDamageLossWorkflowTest extends TestCase
                     'carryover_enabled' => 1,
                 ],
             ],
-        ]);
+        ]));
 
-        $response->assertRedirect();
-
-        // Grade A remains untouched at 25 kg! Grade B is deducted down to 15 kg!
-        $this->assertSame(25.0, $this->stockMovementRepository->stockForProductAndGrade($tomato->id, ProductGrade::GradeA, $this->warehouse->id, $date));
-        $this->assertSame(15.0, $this->stockMovementRepository->stockForProductAndGrade($tomato->id, ProductGrade::GradeB, $this->warehouse->id, $date));
-        $this->assertSame(5.0, $this->stockMovementRepository->stockForProductAndGrade($tomato->id, ProductGrade::Damage, $this->warehouse->id, $date));
-
-        // 4. Execute Daily Clear on Grade DMG: 5 kg closing -> 5 kg wastage, 0 kg carryover
-        $responseDmg = $this->post(route('inventory.daily-close.store'), [
-            'date' => $date,
-            'lines' => [
-                [
-                    'product_id' => $tomato->id,
-                    'warehouse_id' => $this->warehouse->id,
-                    'grade' => 'DMG',
-                    'closing_qty' => 5.0,
-                    'wastage_qty' => 5.0,
-                    'carryover_qty' => 0.0,
-                    'carryover_enabled' => 1,
-                ],
-            ],
-        ]);
-
-        $responseDmg->assertRedirect();
-
-        // Grade DMG is now 0 kg!
-        $this->assertSame(0.0, $this->stockMovementRepository->stockForProductAndGrade($tomato->id, ProductGrade::Damage, $this->warehouse->id, $date));
-        // Total physical inventory is now 25 + 15 + 40 + 0 = 80 kg!
-        $this->assertSame(80.0, $this->stockMovementRepository->currentStockForProduct($tomato->id, $this->warehouse->id, $date));
     }
 
     /**
@@ -181,13 +154,14 @@ class DailyClearAndDamageLossWorkflowTest extends TestCase
         ]);
 
         $date = '2026-10-28';
+        $this->travelTo(Carbon::parse($date.' 12:00:00'));
         $costPerKg = 24.50;
 
         // 50 kg of Grade B at Rs 24.50/kg
         $this->createBatchWithStock($onion, 50.0, ProductGrade::GradeB, $costPerKg, $date);
 
         // Perform Daily Clear: 50 kg closing -> 10 kg wastage, 40 kg carryover
-        $response = $this->post(route('inventory.daily-close.store'), [
+        $this->assertRetiredStockRequest(fn () => $this->post(route('inventory.daily-close.store'), [
             'date' => $date,
             'lines' => [
                 [
@@ -200,36 +174,8 @@ class DailyClearAndDamageLossWorkflowTest extends TestCase
                     'carryover_enabled' => 1,
                 ],
             ],
-        ]);
+        ]));
 
-        $response->assertRedirect();
-
-        // 1. Verify WastageEntry was created for the Damage & Loss Report
-        $wastageEntry = WastageEntry::query()->where('product_id', $onion->id)->latest('id')->first();
-        $this->assertNotNull($wastageEntry);
-        $this->assertEquals(10.0, (float) $wastageEntry->quantity);
-        $this->assertEquals($costPerKg, (float) $wastageEntry->cost_per_kg);
-        $this->assertEquals($date, $wastageEntry->wastage_date->toDateString());
-        $this->assertEquals(ProductGrade::GradeB, $wastageEntry->grade);
-
-        // 2. Verify DamageLossReportService accurately calculates and reports this loss
-        $reportData = $this->damageLossReportService->getReportData([
-            'product_id' => $onion->id,
-            'warehouse_id' => $this->warehouse->id,
-            'start_date' => $date,
-            'end_date' => $date,
-        ]);
-
-        $this->assertSame(10.0, $reportData['summary']->total_damaged_kg);
-        $this->assertSame(245.0, $reportData['summary']->total_damaged_cost); // 10 kg * Rs 24.50
-        $this->assertSame(245.0, $reportData['summary']->total_loss);
-
-        // 3. Verify physical inventory is deducted exactly once (50 - 10 = 40 kg, not double-deducted to 30)
-        $remainingStock = $this->stockMovementRepository->stockForProductAndGrade($onion->id, ProductGrade::GradeB, $this->warehouse->id, $date);
-        $this->assertSame(40.0, $remainingStock);
-
-        $totalStock = $this->stockMovementRepository->currentStockForProduct($onion->id, $this->warehouse->id, $date);
-        $this->assertSame(40.0, $totalStock);
     }
 
     /**
@@ -249,13 +195,14 @@ class DailyClearAndDamageLossWorkflowTest extends TestCase
         ]);
 
         $date = '2026-10-28';
+        $this->travelTo(Carbon::parse($date.' 12:00:00'));
         $nextDay = '2026-10-29';
 
         // 100 kg Grade A received
         $batch = $this->createBatchWithStock($potato, 100.0, ProductGrade::GradeA, 15.0, $date);
 
         // First Daily Close submission: 100 kg -> 20 kg wastage, 80 kg carryover
-        $this->post(route('inventory.daily-close.store'), [
+        $this->assertRetiredStockRequest(fn () => $this->post(route('inventory.daily-close.store'), [
             'date' => $date,
             'lines' => [
                 [
@@ -268,90 +215,8 @@ class DailyClearAndDamageLossWorkflowTest extends TestCase
                     'carryover_enabled' => 1,
                 ],
             ],
-        ]);
+        ]));
 
-        $this->assertSame(80.0, $this->stockMovementRepository->stockForProductAndGrade($potato->id, ProductGrade::GradeA, $this->warehouse->id, $date));
-
-        // Repeat submission for the exact same date and values
-        $this->post(route('inventory.daily-close.store'), [
-            'date' => $date,
-            'lines' => [
-                [
-                    'product_id' => $potato->id,
-                    'warehouse_id' => $this->warehouse->id,
-                    'grade' => 'A',
-                    'closing_qty' => 100.0,
-                    'wastage_qty' => 20.0,
-                    'carryover_qty' => 80.0,
-                    'carryover_enabled' => 1,
-                ],
-            ],
-        ]);
-
-        // Stock must still be 80 kg (no duplicate deduction!)
-        $this->assertSame(80.0, $this->stockMovementRepository->stockForProductAndGrade($potato->id, ProductGrade::GradeA, $this->warehouse->id, $date));
-        // Next day carryover is accurately 80 kg!
-        $this->assertSame(80.0, $this->stockMovementRepository->stockForProductAndGrade($potato->id, ProductGrade::GradeA, $this->warehouse->id, $nextDay));
-
-        // Wastage movements count is exactly 1 (not duplicated)
-        $wastageMovements = StockMovement::query()
-            ->where('product_id', $potato->id)
-            ->where('type', StockMovementType::Wastage->value)
-            ->count();
-        $this->assertSame(1, $wastageMovements);
-
-        // 2. Future Warehouse Reset verification:
-        // Create an un-repaired legacy product with negative historical balance (-12.0 kg)
-        $legacyProduct = Product::factory()->create([
-            'name' => 'Legacy Discrepancy Carrot',
-            'category_id' => $this->category->id,
-            'default_warehouse_id' => $this->warehouse->id,
-        ]);
-
-        $legacyBatch = StockBatch::factory()->create([
-            'product_id' => $legacyProduct->id,
-            'warehouse_id' => $this->warehouse->id,
-            'total_kg' => 0.0,
-            'status' => BatchStatus::Sorted->value,
-            'warehouse_receive_pending' => false,
-            'received_at' => '2026-10-20',
-        ]);
-
-        StockMovement::create([
-            'product_id' => $legacyProduct->id,
-            'batch_id' => $legacyBatch->id,
-            'warehouse_id' => $this->warehouse->id,
-            'created_by' => $this->user->id,
-            'grade' => 'A',
-            'type' => StockMovementType::Out->value,
-            'quantity' => 12.0,
-            'cost_per_unit' => 10.0,
-            'created_at' => '2026-10-20 10:00:00',
-            'notes' => 'Legacy negative discrepancy movement',
-        ]);
-
-        $this->assertSame(-12.0, $this->stockMovementRepository->currentStockForProduct($legacyProduct->id, $this->warehouse->id, $date));
-
-        // Execute future warehouse empty/reset mechanism for date 2026-10-30
-        $resetDate = '2026-10-30';
-        Carbon::setTestNow('2026-10-30 18:00:00');
-        $adjustmentsCreated = $this->stockAdjustmentService->emptyWarehouse($this->warehouse, $resetDate, $this->user->id);
-        $this->assertGreaterThanOrEqual(2, $adjustmentsCreated);
-
-        // Verify: Historical movements in database were NOT deleted (full auditability preserved)
-        $this->assertTrue(StockMovement::where('product_id', $legacyProduct->id)->exists());
-        $this->assertTrue(StockMovement::where('product_id', $potato->id)->exists());
-
-        // Verify: New stock query on reset date returns exactly 0.0 for all products in this warehouse
-        $this->assertSame(0.0, $this->stockMovementRepository->currentStockForProduct($legacyProduct->id, $this->warehouse->id, $resetDate));
-        $this->assertSame(0.0, $this->stockMovementRepository->currentStockForProduct($potato->id, $this->warehouse->id, $resetDate));
-
-        // Verify: Receiving new stock after reset cleanly adds to the 0 baseline
-        Carbon::setTestNow('2026-10-31 09:00:00');
-        $newBatch = $this->createBatchWithStock($potato, 35.0, ProductGrade::GradeA, 16.0, '2026-10-31');
-        $this->assertSame(35.0, $this->stockMovementRepository->currentStockForProduct($potato->id, $this->warehouse->id, '2026-10-31'));
-
-        Carbon::setTestNow(); // Clear test clock
     }
 
     private function createBatchWithStock(Product $product, float $quantity, ProductGrade $grade, float $costPerKg, string $date): StockBatch
@@ -365,9 +230,10 @@ class DailyClearAndDamageLossWorkflowTest extends TestCase
             'status' => BatchStatus::Sorted->value,
             'warehouse_receive_pending' => false,
             'received_at' => $date,
+            'created_at' => $date.' 08:00:00',
         ]);
 
-        StockMovement::create([
+        StockMovement::forceCreate([
             'product_id' => $product->id,
             'batch_id' => $batch->id,
             'warehouse_id' => $this->warehouse->id,
@@ -394,6 +260,7 @@ class DailyClearAndDamageLossWorkflowTest extends TestCase
             'status' => BatchStatus::Pending->value,
             'warehouse_receive_pending' => false,
             'received_at' => $date,
+            'created_at' => $date.' 08:00:00',
         ]);
     }
 }

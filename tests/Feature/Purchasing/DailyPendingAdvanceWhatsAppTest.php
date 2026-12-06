@@ -344,7 +344,7 @@ class DailyPendingAdvanceWhatsAppTest extends TestCase
         ]));
 
         $response->assertOk();
-        $response->assertSee('WhatsApp — Pending Bills');
+        $response->assertSee('Share Pending (WhatsApp)');
         $response->assertSee('https://api.whatsapp.com/send?text=');
     }
 

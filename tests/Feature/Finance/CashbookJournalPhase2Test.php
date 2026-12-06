@@ -20,6 +20,7 @@ use App\Models\User;
 use App\Models\VendorSettlement;
 use App\Services\Cashbook\CompanyPaymentReconciliationService;
 use App\Services\Finance\CompanyMainAccountService;
+use Database\Seeders\Cashbook\LedgerEntryTypeSeeder;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
@@ -55,6 +56,7 @@ class CashbookJournalPhase2Test extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
+        $this->seed(LedgerEntryTypeSeeder::class);
 
         $this->admin = User::factory()->create();
         Role::firstOrCreate(['name' => 'admin']);

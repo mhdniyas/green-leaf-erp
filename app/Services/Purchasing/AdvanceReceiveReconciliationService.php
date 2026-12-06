@@ -23,6 +23,7 @@ use App\Models\StockMovement;
 use App\Models\User;
 use App\Repositories\Inventory\StockBatchRepository;
 use App\Repositories\Purchasing\GoodsReceivedRepository;
+use App\Services\Inventory\LegacyStockMutationGuard;
 use App\Services\Pricing\PriceBoardService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\QueryException;
@@ -1380,6 +1381,10 @@ class AdvanceReceiveReconciliationService
                 $existingBatch = $lockedGrn->stockBatches->firstWhere('goods_received_item_id', $grnItem->id)
                     ?? $lockedGrn->stockBatches->firstWhere('product_id', $grnItem->product_id);
 
+                if ($existingBatch !== null && ! $existingBatch->warehouse_receive_pending && $newMatchedBaseQty > 0.0001) {
+                    LegacyStockMutationGuard::reject();
+                }
+
                 if ($unmatchedItemQty <= 0.0001) {
                     if ($existingBatch) {
                         $wasConfirmed = ! $existingBatch->warehouse_receive_pending;
@@ -1774,7 +1779,7 @@ class AdvanceReceiveReconciliationService
         $warehouseId = isset($filters['warehouse_id']) && $filters['warehouse_id'] !== null ? (int) $filters['warehouse_id'] : null;
 
         $query = PurchaseOrder::query()
-            ->select(['id', 'supplier_id', 'destination_shop_id', 'po_number', 'status', 'order_date', 'created_by', 'created_at', 'updated_at'])
+            ->select(['id', 'supplier_id', 'destination_shop_id', 'fulfillment_type', 'po_number', 'status', 'order_date', 'created_by', 'created_at', 'updated_at'])
             ->whereNotIn('status', ['draft', 'cancelled', 'rejected'])
             ->where(function (Builder $pending): void {
                 $pending->whereHas('goodsReceiveds', fn ($receipts) => app(WarehouseReceiptStateResolver::class)->filter($receipts, 'pending'))
@@ -1798,6 +1803,7 @@ class AdvanceReceiveReconciliationService
             ->with([
                 'supplier:id,name',
                 'destinationShop:id,name',
+                'purchaserCart:id,purchase_order_id,purchase_source',
                 'items.product.orderUnits',
                 'goodsReceiveds' => fn ($receipts) => app(WarehouseReceiptStateResolver::class)->withFacts($receipts->select('goods_received.*'))->withCount('purchaseInvoices')->with('items.product.orderUnits'),
             ])
@@ -1846,6 +1852,9 @@ class AdvanceReceiveReconciliationService
 
         // Attach suggestion and reconciliation context
         $paginator->getCollection()->transform(function (PurchaseOrder $order) use ($warehouseId, $loadoutsByCohort, $candidatesByProduct): array {
+            foreach ($order->goodsReceiveds as $receipt) {
+                $receipt->setRelation('purchaseOrder', $order);
+            }
             $suggestions = $this->getSuggestionsForOrder($order, $warehouseId, $loadoutsByCohort, $candidatesByProduct);
             $receiptState = app(WarehouseReceiptStateResolver::class)->forOrder($order);
 

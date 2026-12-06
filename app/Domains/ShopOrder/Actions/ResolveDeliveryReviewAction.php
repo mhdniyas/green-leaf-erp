@@ -4,10 +4,7 @@ declare(strict_types=1);
 
 namespace App\Domains\ShopOrder\Actions;
 
-use App\DTOs\Inventory\WastageEntryData;
-use App\Enums\Inventory\ProductGrade;
 use App\Enums\Inventory\StockMovementType;
-use App\Enums\Inventory\WastageReason;
 use App\Enums\ShopInvoice\ShopCreditNoteDirection;
 use App\Enums\ShopInvoice\ShopCreditNoteInventoryAction;
 use App\Enums\ShopInvoice\ShopCreditNoteReason;
@@ -17,12 +14,9 @@ use App\Models\ShopInvoice;
 use App\Models\ShopOrder;
 use App\Models\StockMovement;
 use App\Models\User;
-use App\Models\WastageEntry;
-use App\Notifications\NegativeStockCreatedNotification;
 use App\Notifications\ShopDeliveryReviewSubmittedNotification;
 use App\Services\Finance\OwnedShopAccountingService;
-use App\Services\Inventory\StockLedgerService;
-use App\Services\Inventory\WastageService;
+use App\Services\Inventory\LegacyStockMutationGuard;
 use App\Services\ShopInvoices\ShopCreditNoteService;
 use App\Services\ShopInvoices\ShopFinalBillService;
 use App\Services\ShopInvoices\ShopInvoiceIntegrityValidator;
@@ -36,10 +30,8 @@ class ResolveDeliveryReviewAction
 {
     public function __construct(
         private readonly ShopInvoiceService $shopInvoiceService,
-        private readonly StockLedgerService $stockLedgerService,
         private readonly ShopInvoiceIntegrityValidator $shopInvoiceIntegrityValidator,
         private readonly OwnedShopAccountingService $ownedShopAccountingService,
-        private readonly WastageService $wastageService,
         private readonly ShopCreditNoteService $shopCreditNoteService,
     ) {}
 
@@ -248,47 +240,15 @@ class ResolveDeliveryReviewAction
                 }
 
                 if ($shortageQty > 0.0 && in_array($inventoryAction, ['add_back', 'return_to_warehouse'], true)) {
-                    $this->addShortageBackToInventory($lockedOrder, $item, $shortageQty, $userId);
+                    LegacyStockMutationGuard::reject();
                 }
 
                 if ($shortageQty > 0.0 && in_array($inventoryAction, ['wastage', 'record_wastage'], true)) {
-                    $this->recordWastageForShortage($lockedOrder, $item, $shortageQty, $discrepancyType, $discrepancyNote, $userId);
+                    LegacyStockMutationGuard::reject();
                 }
 
                 if ($excessQty > 0.0 && $inventoryAction === 'deduct_extra') {
-                    $orderNumber = (string) $lockedOrder->order_number;
-                    $notePrefix = "Delivery excess approved - Order: {$orderNumber}; Item: {$item->id}";
-
-                    $alreadyExists = StockMovement::query()
-                        ->where('shop_order_item_id', $item->id)
-                        ->where('type', StockMovementType::Out->value)
-                        ->where('notes', 'like', "{$notePrefix}%")
-                        ->exists();
-
-                    if (! $alreadyExists) {
-                        $itemGradeStr = is_object($item->product_grade ?? null) ? $item->product_grade->value : ($item->product_grade ?? 'A');
-                        $itemGradeEnum = ProductGrade::tryFrom((string) $itemGradeStr);
-                        $availableStock = $this->stockLedgerService->availableStockForProduct((int) $item->product_id, null, $itemGradeEnum);
-                        $this->stockLedgerService->consumeStockForProductAllowingNegative(
-                            (int) $item->product_id,
-                            $excessQty,
-                            $userId,
-                            StockMovementType::Out,
-                            "Delivery excess approved - Order: {$lockedOrder->order_number}; Item: {$item->id}",
-                            (int) $item->id,
-                            null,
-                            $itemGradeEnum,
-                        );
-
-                        if ($excessQty > $availableStock + 0.001) {
-                            $this->notifyAdminsAboutNegativeStock(
-                                $item->product?->name ?? 'Unknown product',
-                                $lockedOrder->order_number,
-                                round($excessQty - max(0.0, $availableStock), 2),
-                                (string) $item->unit,
-                            );
-                        }
-                    }
+                    LegacyStockMutationGuard::reject();
                 }
 
                 $item->update([
@@ -731,137 +691,6 @@ class ResolveDeliveryReviewAction
             $existing,
             '['.now()->format('d M Y H:i').'] '.$message,
         ])));
-    }
-
-    private function addShortageBackToInventory(
-        ShopOrder $order,
-        object $item,
-        float $shortageQty,
-        int $userId
-    ): void {
-        $orderNumber = (string) $order->order_number;
-        $notePrefix = "Delivery shortage added back to inventory - Order: {$orderNumber}; Item: {$item->id}";
-
-        $alreadyExists = StockMovement::query()
-            ->where('shop_order_item_id', $item->id)
-            ->where('type', StockMovementType::SaleReversal->value)
-            ->where('notes', 'like', "{$notePrefix}%")
-            ->exists();
-
-        if ($alreadyExists) {
-            return;
-        }
-
-        $remainingQty = $shortageQty;
-        $itemGradeStr = is_object($item->product_grade ?? null) ? $item->product_grade->value : ($item->product_grade ?? 'A');
-        $sourceMovements = StockMovement::query()
-            ->where('product_id', $item->product_id)
-            ->where('type', StockMovementType::Out->value)
-            ->where(function ($query) use ($item, $order, $itemGradeStr) {
-                $query->where('shop_order_item_id', $item->id)
-                    ->orWhere(function ($q) use ($order, $itemGradeStr) {
-                        $q->where('notes', 'like', "%Order: {$order->order_number}%")
-                            ->where('grade', $itemGradeStr);
-                    });
-            })
-            ->oldest('id')
-            ->get();
-
-        foreach ($sourceMovements as $sourceMovement) {
-            if ($remainingQty <= 0.001) {
-                break;
-            }
-
-            $reversalQty = min($remainingQty, (float) $sourceMovement->quantity);
-
-            StockMovement::query()->create([
-                'batch_id' => $sourceMovement->batch_id,
-                'product_id' => $item->product_id,
-                'warehouse_id' => $sourceMovement->warehouse_id,
-                'shop_order_item_id' => $item->id,
-                'created_by' => $userId,
-                'grade' => $sourceMovement->grade,
-                'type' => StockMovementType::SaleReversal,
-                'quantity' => $reversalQty,
-                'cost_per_unit' => $sourceMovement->cost_per_unit,
-                'notes' => "Delivery shortage added back to inventory - Order: {$order->order_number}; Item: {$item->id}",
-            ]);
-
-            $remainingQty = round($remainingQty - $reversalQty, 3);
-        }
-
-        if ($remainingQty > 0.001) {
-            throw ValidationException::withMessages([
-                "approved_delivered_qty.{$item->id}" => 'Short quantity cannot be added back because the original loadout stock movement was not found.',
-            ]);
-        }
-    }
-
-    private function recordWastageForShortage(
-        ShopOrder $order,
-        object $item,
-        float $shortageQty,
-        string $discrepancyType,
-        ?string $discrepancyNote,
-        int $userId
-    ): void {
-        $orderNumber = (string) $order->order_number;
-        $notePrefix = "Delivery review wastage - Order: {$orderNumber}; Item: {$item->id}";
-
-        $alreadyExists = WastageEntry::query()
-            ->where('notes', 'like', "{$notePrefix}%")
-            ->exists();
-
-        if ($alreadyExists) {
-            return;
-        }
-
-        $itemGradeStr = is_object($item->product_grade ?? null) ? $item->product_grade->value : ($item->product_grade ?? 'A');
-        $sourceMovement = StockMovement::query()
-            ->where('product_id', $item->product_id)
-            ->where('type', StockMovementType::Out->value)
-            ->where(function ($query) use ($item, $orderNumber, $itemGradeStr) {
-                $query->where('shop_order_item_id', $item->id)
-                    ->orWhere(function ($q) use ($orderNumber, $itemGradeStr) {
-                        $q->where('notes', 'like', "%Order: {$orderNumber}%")
-                            ->where('grade', $itemGradeStr);
-                    });
-            })
-            ->oldest('id')
-            ->first();
-
-        $batchId = $sourceMovement?->batch_id ?? (is_numeric($item->batch_id ?? null) ? (int) $item->batch_id : null);
-        $grade = (string) ($sourceMovement?->grade?->value ?? $itemGradeStr);
-
-        $wastageReason = match ($discrepancyType) {
-            'transit_damage', 'wastage_damage', 'wastage' => WastageReason::TransitDamage,
-            'rotten' => WastageReason::Rotten,
-            'expired' => WastageReason::Expired,
-            'unsold' => WastageReason::Unsold,
-            'sorting_damage', 'loadout_mistake' => WastageReason::SortingDamage,
-            default => WastageReason::TransitDamage,
-        };
-
-        $notes = $notePrefix."; Reason: {$discrepancyType}".($discrepancyNote ? " - Note: {$discrepancyNote}" : '');
-
-        $this->wastageService->record(new WastageEntryData(
-            productId: (int) $item->product_id,
-            batchId: $batchId,
-            grade: $grade,
-            quantity: $shortageQty,
-            costPerKg: (float) ($item->unit_cost ?: ($sourceMovement?->cost_per_unit ?? 0)),
-            reason: $wastageReason,
-            wastageDate: $order->business_date ? $order->business_date->toDateString() : today()->toDateString(),
-            notes: $notes,
-        ), $userId);
-    }
-
-    private function notifyAdminsAboutNegativeStock(string $productName, string $orderNumber, float $negativeQty, string $unit): void
-    {
-        User::role('admin')
-            ->get()
-            ->each
-            ->notify(new NegativeStockCreatedNotification($productName, $orderNumber, $negativeQty, $unit));
     }
 
     private function notifyAdminsAboutDeliveryReview(ShopOrder $order): void

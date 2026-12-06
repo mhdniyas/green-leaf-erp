@@ -16,6 +16,7 @@ use App\Services\Finance\JournalService;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class PurchaseInvoiceService
 {
@@ -83,6 +84,11 @@ class PurchaseInvoiceService
     public function updateStatus(PurchaseInvoice $invoice, string $status): PurchaseInvoice
     {
         return DB::transaction(function () use ($invoice, $status): PurchaseInvoice {
+            $invoice = PurchaseInvoice::query()->lockForUpdate()->findOrFail($invoice->id);
+            if ($invoice->isCancelled()) {
+                throw ValidationException::withMessages(['invoice' => 'Cancelled purchase invoices cannot be changed.']);
+            }
+
             $this->verificationService->assertScopeNotFinalizedForInvoice($invoice);
 
             $invoice->update(['status' => $status]);
@@ -97,6 +103,11 @@ class PurchaseInvoiceService
     public function updatePayment(PurchaseInvoice $invoice, array $payload): PurchaseInvoice
     {
         return DB::transaction(function () use ($invoice, $payload): PurchaseInvoice {
+            $invoice = PurchaseInvoice::query()->lockForUpdate()->findOrFail($invoice->id);
+            if ($invoice->isCancelled()) {
+                throw ValidationException::withMessages(['invoice' => 'Cancelled purchase invoices cannot receive payments.']);
+            }
+
             $this->verificationService->assertScopeNotFinalizedForInvoice($invoice);
 
             $invoice->loadMissing(['supplier', 'purchaserCart']);
@@ -274,6 +285,11 @@ class PurchaseInvoiceService
     public function fixCalculationError(PurchaseInvoice $invoice): array
     {
         return DB::transaction(function () use ($invoice): array {
+            $invoice = PurchaseInvoice::query()->lockForUpdate()->findOrFail($invoice->id);
+            if ($invoice->isCancelled()) {
+                throw ValidationException::withMessages(['invoice' => 'Cancelled purchase invoices cannot be recalculated.']);
+            }
+
             $this->verificationService->assertScopeNotFinalizedForInvoice($invoice);
 
             $invoice->loadMissing(['supplier', 'purchaserCart.items', 'goodsReceived.items']);

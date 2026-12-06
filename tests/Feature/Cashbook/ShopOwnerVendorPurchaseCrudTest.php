@@ -630,8 +630,7 @@ class ShopOwnerVendorPurchaseCrudTest extends TestCase
         $today = now('Asia/Kolkata')->toDateString();
 
         $response = $this->actingAs($this->purchaserUser)->get(route('shop-owner.cashbook.vendor-purchases'));
-        $response->assertRedirect(route('dashboard'));
-        $response->assertSessionHas('error');
+        $response->assertForbidden();
 
         $storeRes = $this->actingAs($this->purchaserUser)->postJson(route('shop-owner.purchasing.store'), [
             'shop_ledger_entry_setting_id' => $this->vendorCategory->id,

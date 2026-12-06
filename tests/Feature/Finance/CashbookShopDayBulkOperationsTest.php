@@ -274,20 +274,28 @@ class CashbookShopDayBulkOperationsTest extends TestCase
         $stmt3 = CompanyAccountStatementEntry::where('source_id', $tx3['transaction']->id)->firstOrFail();
         $this->reconciliationService->verifyPendingShopCollection($stmt3, $this->admin->id);
 
-        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', [
+        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', [
             'shop' => $this->sanaProfile->slug,
             'date' => $date,
         ]));
 
         $response->assertOk()
-            ->assertSee('Review Collections (1)')
-            ->assertSee('Approve for receipt tracking')
-            ->assertSee('Confirm Company Receipt (1)')
-            ->assertSee('Confirm received')
-            ->assertSee('Received Collections (1)')
-            ->assertSee('₹14,280.00')
-            ->assertSee('₹2,421.00')
-            ->assertSee('₹961.00');
+            ->assertViewIs('admin.cashbook.shops.overview')
+            ->assertSee('Operations')
+            ->assertSee('Banking Verification')
+            ->assertSee(route('admin.cashbook.shop.history.banking', $this->sanaProfile->slug));
+
+        $settlement = $response->viewData('dailySettlement');
+        $collections = collect($settlement['collections'])->keyBy('id');
+        $this->assertCount(3, $collections);
+        $this->assertSame([$tx1['transaction']->id], $collections->where('can_accept', true)->keys()->all());
+        $this->assertSame([$tx2['transaction']->id], $collections->where('can_verify', true)->keys()->all());
+        $this->assertSame([$tx3['transaction']->id], $collections->where('is_received', true)->keys()->all());
+        $this->assertSame(14280.0, $collections[$tx1['transaction']->id]['amount']);
+        $this->assertSame(2421.0, $collections[$tx2['transaction']->id]['amount']);
+        $this->assertSame(961.0, $collections[$tx3['transaction']->id]['amount']);
+        $this->assertSame(2421.0, $settlement['company_receipt_status']['pending_verification']);
+        $this->assertSame(961.0, $settlement['company_receipt_status']['verified_received']);
     }
 
     public function test_4_5_6_7_8_9_admin_can_accept_selected_entries_atomically(): void
@@ -465,6 +473,7 @@ class CashbookShopDayBulkOperationsTest extends TestCase
             'entered_by' => $this->admin->id,
         ]);
         $this->dailyLedgerService->approveEntry($tx['transaction'], $this->admin->id);
+        $openingBankBalance = (float) $this->kotakBank->fresh()->current_balance;
 
         // 1st verify
         $this->actingAs($this->admin)->post(route('admin.cashbook.shop.day.verify-selected', [
@@ -472,9 +481,13 @@ class CashbookShopDayBulkOperationsTest extends TestCase
         ]), [
             'business_date' => $date,
             'transaction_ids' => [$tx['transaction']->id],
-        ]);
+        ])->assertRedirect()->assertSessionHas('success');
 
         $kotakBalance = (float) $this->kotakBank->fresh()->current_balance;
+        $this->assertSame($openingBankBalance + 15000.0, $kotakBalance);
+        $originalTransaction = $tx['transaction']->fresh()->getAttributes();
+        $originalStatements = CompanyAccountStatementEntry::query()->orderBy('id')->get()->map->getAttributes()->all();
+        $originalJournals = JournalEntry::query()->orderBy('id')->get()->map->getAttributes()->all();
 
         // 2nd duplicate verify attempt
         $res2 = $this->actingAs($this->admin)->post(route('admin.cashbook.shop.day.verify-selected', [
@@ -484,10 +497,13 @@ class CashbookShopDayBulkOperationsTest extends TestCase
             'transaction_ids' => [$tx['transaction']->id],
         ]);
 
-        $res2->assertRedirect()->assertSessionHas('error');
+        $res2->assertRedirect()->assertSessionHas('success')->assertSessionMissing('error');
 
         // Bank balance must remain identical (no double increment)
         $this->assertSame($kotakBalance, (float) $this->kotakBank->fresh()->current_balance);
+        $this->assertSame($originalTransaction, $tx['transaction']->fresh()->getAttributes());
+        $this->assertSame($originalStatements, CompanyAccountStatementEntry::query()->orderBy('id')->get()->map->getAttributes()->all());
+        $this->assertSame($originalJournals, JournalEntry::query()->orderBy('id')->get()->map->getAttributes()->all());
     }
 
     public function test_21_non_admin_cannot_execute_bulk_actions(): void
@@ -585,7 +601,7 @@ class CashbookShopDayBulkOperationsTest extends TestCase
         $stmtCountBefore = CompanyAccountStatementEntry::count();
         $bankBalanceBefore = (float) $this->kotakBank->fresh()->current_balance;
 
-        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', [
+        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', [
             'shop' => $this->sanaProfile->slug,
             'date' => $date,
         ]));

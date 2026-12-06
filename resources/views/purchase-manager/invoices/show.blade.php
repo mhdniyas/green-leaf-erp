@@ -278,7 +278,7 @@
                                     Gross item total (<strong>₹{{ number_format($invoice->itemsGrossTotal(), 2) }}</strong>) does not match stored amount (<strong>₹{{ number_format((float) $invoice->amount, 2) }}</strong>).
                                     Can <strong>only be updated by Admin</strong>.
                                 </p>
-                                @if (auth()->user()?->hasRole('admin'))
+                                @if (! $invoice->isCancelled() && auth()->user()?->hasRole('admin'))
                                     <form action="{{ route('purchasing.invoices.fix-calculation', $invoice) }}" method="POST" class="mt-2.5">
                                         @csrf
                                         <button type="submit" class="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-xl bg-rose-700 px-3 text-xs font-black text-white hover:bg-rose-800 shadow-xs transition-colors">
@@ -297,7 +297,7 @@
                     <div class="mt-3 flex flex-col gap-2">
 
                         {{-- Main Payment Update Button --}}
-                        @can('update', $invoice)
+                        @if (! $invoice->isCancelled() && auth()->user()->can('update', $invoice))
                             @if (! $invoice->hasCalculationError() || auth()->user()?->hasRole('admin'))
                                 <button
                                     type="button"
@@ -351,7 +351,7 @@
                                     </button>
                                 </form>
                             @endif
-                        @endcan
+                        @endif
 
                         @can('cancel', $invoice)
                             <button
@@ -424,7 +424,7 @@
     </div>
 
     {{-- ===== PAYMENT MODAL ===== --}}
-    @can('update', $invoice)
+    @if (! $invoice->isCancelled() && auth()->user()->can('update', $invoice))
     <div id="pm-overlay" class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-900/60 p-4 backdrop-blur-xs" onclick="if(event.target===this)closePaymentModal()">
         <div class="w-full max-w-md rounded-2xl border border-slate-200 bg-white shadow-2xl">
             {{-- Modal Header --}}
@@ -564,7 +564,7 @@
             </form>
         </div>
     </div>
-    @endcan
+    @endif
 
     @can('cancel', $invoice)
         <div id="cancel-bill-overlay" class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-900/60 p-4 backdrop-blur-xs" onclick="if(event.target===this)closeCancelBillModal()">

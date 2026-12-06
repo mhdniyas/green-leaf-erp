@@ -9,7 +9,6 @@ use App\Enums\Inventory\BatchStatus;
 use App\Enums\Inventory\ProductGrade;
 use App\Enums\Inventory\StockMovementType;
 use App\Enums\ShopInvoice\ShopCreditNoteDirection;
-use App\Enums\ShopInvoice\ShopCreditNoteReason;
 use App\Enums\ShopInvoice\ShopCreditNoteStatus;
 use App\Models\Cashbook\ShopLedgerTransaction;
 use App\Models\DailyPriceApproval;
@@ -295,7 +294,7 @@ class DeliveryReviewCreditNoteIntegrationTest extends TestCase
             $order,
             [$orderItems[0]->id => 45.0],
             [],
-            [$orderItems[0]->id => 'return_to_warehouse'],
+            [$orderItems[0]->id => 'none'],
             [$orderItems[0]->id => 'loadout_mistake'],
             [],
             $this->admin->id,
@@ -341,11 +340,13 @@ class DeliveryReviewCreditNoteIntegrationTest extends TestCase
             ['qty' => 50.0, 'price' => 40.0, 'received_qty' => 55.0],
         ]);
 
+        $this->assertLegacyInventoryResolutionRejected($order, $invoice, $orderItems[0]->id, 55.0, 'deduct_extra');
+
         $this->action->approve(
             $order,
             [$orderItems[0]->id => 55.0],
             [],
-            [$orderItems[0]->id => 'deduct_extra'],
+            [$orderItems[0]->id => 'none'],
             [],
             [],
             $this->admin->id,
@@ -377,73 +378,20 @@ class DeliveryReviewCreditNoteIntegrationTest extends TestCase
 
     public function test_04_damaged_quantity_creates_wastage_entry_once_and_categorizes_credit_note(): void
     {
-        [$order, $invoice, $orderItems, $invoiceItems] = $this->createOrderAndInvoice([
+        [$order, $invoice, $orderItems] = $this->createOrderAndInvoice([
             ['qty' => 30.0, 'price' => 40.0, 'received_qty' => 25.0],
         ]);
 
-        $this->action->approve(
-            $order,
-            [$orderItems[0]->id => 25.0],
-            [],
-            [$orderItems[0]->id => 'wastage'],
-            [$orderItems[0]->id => 'transit_damage'],
-            [$orderItems[0]->id => 'Damaged during transit'],
-            $this->admin->id,
-            'Approved 5kg wastage'
-        );
-
-        // Wastage entry created exactly once
-        $wastageCount = WastageEntry::query()
-            ->where('product_id', $this->tomato->id)
-            ->where('quantity', 5.0)
-            ->count();
-        $this->assertSame(1, $wastageCount);
-
-        // Credit note created with DamageWastage reason
-        $freshInvoice = $invoice->fresh(['creditNotes']);
-        $cn = $freshInvoice->creditNotes->first();
-        $this->assertSame(ShopCreditNoteReason::DamageWastage, $cn->reason_type);
-        $this->assertSame(200.0, (float) $cn->total_credit_amount);
-
-        // Original invoice unchanged
-        $this->assertSame(1200.0, (float) $freshInvoice->final_total);
+        $this->assertLegacyInventoryResolutionRejected($order, $invoice, $orderItems[0]->id, 25.0, 'wastage');
     }
 
     public function test_05_returned_stock_restores_inventory_exactly_once(): void
     {
-        [$order, $invoice, $orderItems, $invoiceItems] = $this->createOrderAndInvoice([
+        [$order, $invoice, $orderItems] = $this->createOrderAndInvoice([
             ['qty' => 30.0, 'price' => 40.0, 'received_qty' => 20.0],
         ]);
 
-        $initialWarehouseStock = StockMovement::query()
-            ->where('product_id', $this->tomato->id)
-            ->where('type', StockMovementType::SaleReversal->value)
-            ->count();
-        $this->assertSame(0, $initialWarehouseStock);
-
-        $this->action->approve(
-            $order,
-            [$orderItems[0]->id => 20.0],
-            [],
-            [$orderItems[0]->id => 'return_to_warehouse'],
-            [$orderItems[0]->id => 'delivery_mistake'],
-            [],
-            $this->admin->id,
-            'Returned 10kg'
-        );
-
-        // Exactly one SaleReversal stock movement of 10kg
-        $reversals = StockMovement::query()
-            ->where('product_id', $this->tomato->id)
-            ->where('type', StockMovementType::SaleReversal->value)
-            ->get();
-        $this->assertCount(1, $reversals);
-        $this->assertSame(10.0, (float) $reversals->first()->quantity);
-
-        // Credit note created with 10kg credit
-        $freshInvoice = $invoice->fresh(['creditNotes']);
-        $cn = $freshInvoice->creditNotes->first();
-        $this->assertSame(400.0, (float) $cn->total_credit_amount);
+        $this->assertLegacyInventoryResolutionRejected($order, $invoice, $orderItems[0]->id, 20.0, 'return_to_warehouse');
     }
 
     public function test_06_multiple_products_and_grades_shortage_and_excess_create_separate_notes(): void
@@ -494,8 +442,8 @@ class DeliveryReviewCreditNoteIntegrationTest extends TestCase
             ],
             [],
             [
-                $orderItems[0]->id => 'return_to_warehouse',
-                $orderItems[1]->id => 'deduct_extra',
+                $orderItems[0]->id => 'none',
+                $orderItems[1]->id => 'none',
             ],
             [],
             [],
@@ -539,7 +487,7 @@ class DeliveryReviewCreditNoteIntegrationTest extends TestCase
             $order,
             [$orderItems[0]->id => 45.0],
             [],
-            [$orderItems[0]->id => 'return_to_warehouse'],
+            [$orderItems[0]->id => 'none'],
             [],
             [],
             $this->admin->id,
@@ -550,14 +498,14 @@ class DeliveryReviewCreditNoteIntegrationTest extends TestCase
         $stockMovementCountBefore = StockMovement::where('type', StockMovementType::SaleReversal->value)->count();
 
         $this->assertSame(1, $creditNoteCountBefore);
-        $this->assertSame(1, $stockMovementCountBefore);
+        $this->assertSame(0, $stockMovementCountBefore);
 
         // Second approval call on already approved order
         $this->action->approve(
             $order->fresh(),
             [$orderItems[0]->id => 45.0],
             [],
-            [$orderItems[0]->id => 'return_to_warehouse'],
+            [$orderItems[0]->id => 'none'],
             [],
             [],
             $this->admin->id,
@@ -568,7 +516,7 @@ class DeliveryReviewCreditNoteIntegrationTest extends TestCase
         $stockMovementCountAfter = StockMovement::where('type', StockMovementType::SaleReversal->value)->count();
 
         $this->assertSame(1, $creditNoteCountAfter);
-        $this->assertSame(1, $stockMovementCountAfter);
+        $this->assertSame(0, $stockMovementCountAfter);
     }
 
     public function test_08_approval_reversal_is_blocked_when_finalized_credit_notes_exist(): void
@@ -581,7 +529,7 @@ class DeliveryReviewCreditNoteIntegrationTest extends TestCase
             $order,
             [$orderItems[0]->id => 45.0],
             [],
-            [$orderItems[0]->id => 'return_to_warehouse'],
+            [$orderItems[0]->id => 'none'],
             [],
             [],
             $this->admin->id,
@@ -608,7 +556,7 @@ class DeliveryReviewCreditNoteIntegrationTest extends TestCase
             $order,
             [$orderItems[0]->id => 45.0],
             [],
-            [$orderItems[0]->id => 'return_to_warehouse'],
+            [$orderItems[0]->id => 'none'],
             [],
             [],
             $this->admin->id,
@@ -709,7 +657,7 @@ class DeliveryReviewCreditNoteIntegrationTest extends TestCase
             $order,
             [$orderItems[0]->id => 5.0],
             [],
-            [$orderItems[0]->id => 'return_to_warehouse'],
+            [$orderItems[0]->id => 'none'],
             [],
             [],
             $this->admin->id,
@@ -758,5 +706,26 @@ class DeliveryReviewCreditNoteIntegrationTest extends TestCase
         $this->assertSame(0, ShopCreditNote::where('shop_invoice_id', $invoice->id)->count());
         $this->assertSame('pending', $order->fresh()->delivery_review_status);
         $this->assertSame(2000.0, (float) $invoice->fresh()->final_total);
+    }
+
+    private function assertLegacyInventoryResolutionRejected(ShopOrder $order, ShopInvoice $invoice, int $itemId, float $quantity, string $action): void
+    {
+        $beforeMovements = StockMovement::query()->orderBy('id')->get()->toArray();
+        $beforeInvoice = $invoice->fresh()->getRawOriginal();
+        $beforeOrder = $order->fresh()->getRawOriginal();
+        $beforeWastageCount = WastageEntry::count();
+
+        try {
+            $this->action->approve($order, [$itemId => $quantity], [], [$itemId => $action], [], [], $this->admin->id, 'Legacy stock action');
+            $this->fail('Legacy delivery review stock changes must be rejected.');
+        } catch (ValidationException $exception) {
+            $this->assertArrayHasKey('inventory', $exception->errors());
+        }
+
+        $this->assertSame($beforeMovements, StockMovement::query()->orderBy('id')->get()->toArray());
+        $this->assertSame($beforeInvoice, $invoice->fresh()->getRawOriginal());
+        $this->assertSame($beforeOrder, $order->fresh()->getRawOriginal());
+        $this->assertSame($beforeWastageCount, WastageEntry::count());
+        $this->assertSame(0, $invoice->creditNotes()->count());
     }
 }

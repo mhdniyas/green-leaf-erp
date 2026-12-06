@@ -22,6 +22,7 @@ use App\Models\StockMovement;
 use App\Models\Supplier;
 use App\Models\User;
 use App\Models\Warehouse;
+use App\Models\WastageEntry;
 use App\Repositories\Inventory\StockMovementRepository;
 use App\Services\Inventory\StockLedgerService;
 use App\Services\Inventory\WastageService;
@@ -303,8 +304,8 @@ class StockOutIntegrationTest extends TestCase
             'created_by' => $this->receiver->id,
         ]);
 
-        // Record 10 KG wastage
-        $this->wastageService->record(new WastageEntryData(
+        // Existing historical damage remains readable after retiring standalone posting.
+        $legacyDamage = new WastageEntryData(
             productId: $this->product->id,
             batchId: $pendingBatch->id,
             grade: 'U',
@@ -313,7 +314,8 @@ class StockOutIntegrationTest extends TestCase
             reason: WastageReason::Rotten,
             wastageDate: now()->toDateString(),
             notes: 'Test wastage single deduction',
-        ), $this->receiver->id);
+        );
+        WastageEntry::factory()->create([...$legacyDamage->toArray(), 'recorded_by' => $this->receiver->id]);
 
         // Verify remaining qty on batch is 40 KG
         $this->assertSame(40.0, (float) $pendingBatch->fresh()->remaining_qty);

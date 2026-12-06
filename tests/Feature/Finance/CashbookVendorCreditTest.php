@@ -401,6 +401,7 @@ class CashbookVendorCreditTest extends TestCase
             }
         }
 
+        DB::flushQueryLog();
         DB::enableQueryLog();
 
         $responseSummary = $this->actingAs($this->admin)->get(route('admin.cashbook.finance.purchase.reports.credit-purchases'));
@@ -411,6 +412,7 @@ class CashbookVendorCreditTest extends TestCase
 
         $this->assertLessThan(25, $summaryQueries, "Vendor credit summary executed {$summaryQueries} queries.");
 
+        DB::flushQueryLog();
         DB::enableQueryLog();
 
         $responseDetail = $this->actingAs($this->admin)->get(route('admin.cashbook.finance.vendor-credit.show', $this->supplier));
@@ -809,7 +811,7 @@ class CashbookVendorCreditTest extends TestCase
     private function creditInvoice(string $number, float $amount): PurchaseInvoice
     {
         return PurchaseInvoice::factory()->for($this->supplier)->create([
-            'supplier_id' => $this->supplier->id, 'invoice_number' => $number, 'amount' => $amount, 'discount_amount' => 0,
+            'supplier_id' => $this->supplier->id, 'status' => 'pending', 'invoice_number' => $number, 'amount' => $amount, 'discount_amount' => 0,
             'paid_amount' => 0, 'payment_method' => 'Credit', 'payment_status' => 'credit_pending_approval', 'payment_paid_by' => 'vendor_credit',
         ]);
     }

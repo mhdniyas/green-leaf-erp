@@ -1037,7 +1037,11 @@ class AdvanceReceiveReconciliationTest extends TestCase
         $this->assertEquals(120.0, (float) $orderItem->fresh()->loaded_qty);
         $this->assertEquals(120.0, (float) $orderItem->fresh()->actual_weight);
         $this->assertSame('submitted', $shopOrder->fresh()->state);
-        $this->assertSame($movementCountBefore, StockMovement::count());
+        $this->assertSame($movementCountBefore + 1, StockMovement::count());
+        $receipt = StockMovement::latest('id')->firstOrFail();
+        $this->assertSame('in', $receipt->type->value);
+        $this->assertEquals(100.0, (float) $receipt->quantity);
+        $this->assertNull($receipt->shop_order_item_id);
     }
 
     public function test_phase2b_scenario11_unit_safety_and_conversion_drift_prevention(): void

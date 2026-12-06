@@ -8,9 +8,10 @@ use App\Models\Account;
 use App\Models\Cashbook\CompanyAccount;
 use App\Models\Cashbook\CompanyAccountStatementEntry;
 use App\Models\Cashbook\LedgerEntryType;
+use App\Models\Cashbook\ShopBankSettlementAdjustment;
+use App\Models\Cashbook\ShopBankSettlementAdjustmentRule;
 use App\Models\Cashbook\ShopLedgerEntrySetting;
 use App\Models\Cashbook\ShopLedgerProfile;
-use App\Models\Cashbook\ShopLedgerTransaction;
 use App\Models\Shop;
 use App\Models\User;
 use App\Services\Cashbook\CompanyMoneyPositionService;
@@ -269,26 +270,32 @@ class CashbookShopDayCollectionPageTest extends TestCase
         $this->reconciliationService->verifyPendingShopCollection($stmtPaytm, $this->admin->id);
 
         // Request shop day view
-        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', [
+        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', [
             'shop' => $this->sanaProfile->slug,
             'date' => $businessDate,
         ]));
 
         $response->assertOk()
-            ->assertSee('Shop Position')
-            ->assertSee('Money Location &amp; Payment Breakdown', false)
+            ->assertSee('Current Position')
+            ->assertSee('Shop Summary')
+            ->assertSee('Company Payable &amp; Settlement', false)
             ->assertSee('Adjustments')
-            ->assertSee('Settlement Summary')
-            ->assertSee('Breakdown of Still to Settle')
-            ->assertSee('₹68,292.00') // Gross Sales
-            ->assertSee('₹48,962.00') // Company Received
-            ->assertSee('₹2,780.00')  // Needs Verification
-            ->assertSee('₹14,550.00') // Cash With Shop (16550 - 2000 rent deduction)
-            ->assertSee('₹17,330.00') // Still To Settle (66292 - 48962 = 17330)
+            ->assertSee('₹68,292.00')
+            ->assertSee('₹48,962.00')
             ->assertSee('Kotak Bank')
-            ->assertSee('HDFC Bank')
-            ->assertSee('RECEIVED')
-            ->assertSee('Cash With Shop');
+            ->assertSee('HDFC Bank');
+        $settlement = $response->viewData('dailySettlement');
+        $this->assertSame(68292.0, $settlement['gross_sales']);
+        $this->assertSame(2000.0, $settlement['total_deductions']);
+        $this->assertSame(48962.0, $settlement['company_receipt_status']['verified_received']);
+        $this->assertSame(2780.0, $settlement['company_receipt_status']['pending_verification']);
+        $this->assertSame(14550.0, $settlement['company_receipt_status']['cash_still_with_shop']);
+        $this->assertSame(66292.0, $settlement['settlement_summary']['expected_payable']);
+        $this->assertSame(17330.0, $settlement['settlement_summary']['outstanding_to_settle']);
+        $collections = collect($settlement['collections'])->keyBy('id');
+        $this->assertTrue($collections[$paytm['transaction']->id]['is_received']);
+        $this->assertTrue($collections[$card['transaction']->id]['can_verify']);
+        $this->assertSame('CASH WITH SHOP', $collections[$cash['transaction']->id]['status']);
     }
 
     public function test_collection_rows_only_expose_view_and_do_not_expose_verify_or_reconcile(): void
@@ -305,7 +312,7 @@ class CashbookShopDayCollectionPageTest extends TestCase
         ]);
         $this->dailyLedgerService->approveEntry($paytm['transaction'], $this->admin->id);
 
-        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', [
+        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', [
             'shop' => $this->sanaProfile->slug,
             'date' => $businessDate,
         ]));
@@ -322,27 +329,120 @@ class CashbookShopDayCollectionPageTest extends TestCase
     public function test_query_count_is_bounded_and_creates_zero_mutations(): void
     {
         $businessDate = '2026-08-29';
-
-        $initialTxCount = ShopLedgerTransaction::count();
-
-        DB::flushQueryLog();
-        DB::enableQueryLog();
-
-        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', [
+        $url = route('admin.cashbook.shop.overview', [
             'shop' => $this->sanaProfile->slug,
             'date' => $businessDate,
-        ]));
+        ]);
 
-        $response->assertOk();
+        foreach ([['Bank Bonus', 'plus', 75.25], ['Bank Fee', 'minus', 25.00]] as [$label, $direction, $amount]) {
+            $rule = ShopBankSettlementAdjustmentRule::query()->create([
+                'shop_id' => $this->sana->id,
+                'entry_type_id' => $this->paytmType->id,
+                'label' => $label,
+                'direction' => $direction,
+                'enabled' => true,
+                'created_by' => $this->admin->id,
+            ]);
+            ShopBankSettlementAdjustment::query()->create([
+                'shop_id' => $this->sana->id,
+                'business_date' => $businessDate,
+                'entry_type_id' => $this->paytmType->id,
+                'rule_id' => $rule->id,
+                'label' => $label,
+                'direction' => $direction,
+                'amount' => $amount,
+                'created_by' => $this->admin->id,
+            ]);
+        }
 
-        $queryCount = count(DB::getQueryLog());
-        $this->assertLessThanOrEqual(75, $queryCount);
+        $businessTables = ['shop_ledger_transactions', 'journal_entries', 'cashbook_company_account_statement_entries', 'stock_batches', 'stock_movements', 'stock_adjustments'];
+        $businessCounts = fn (): array => collect($businessTables)
+            ->mapWithKeys(fn (string $table): array => [$table => DB::table($table)->count()])
+            ->all();
+        $loadOverview = function () use ($url, $businessCounts, $businessTables): array {
+            $before = $businessCounts();
+            DB::flushQueryLog();
+            DB::enableQueryLog();
 
-        // Ensure zero DB mutation on read
-        $this->assertSame($initialTxCount, ShopLedgerTransaction::count());
+            try {
+                $response = $this->actingAs($this->admin)->get($url)->assertOk();
+                $queries = DB::getQueryLog();
+            } finally {
+                DB::disableQueryLog();
+            }
+
+            $this->assertSame($before, $businessCounts());
+            foreach ($queries as $query) {
+                if (preg_match('/^\s*(insert|update|delete|replace)\b/i', $query['query']) !== 1) {
+                    continue;
+                }
+                foreach ($businessTables as $table) {
+                    $this->assertStringNotContainsString($table, $query['query']);
+                }
+            }
+
+            return [$response, count($queries)];
+        };
+
+        [$emptyResponse, $emptyQueryCount] = $loadOverview();
+        $this->assertCount(0, $emptyResponse->viewData('dailySettlement')['collections']);
+
+        $first = $this->dailyLedgerService->recordEntry([
+            'shop_id' => $this->sana->id,
+            'business_date' => $businessDate,
+            'entry_type_code' => $this->paytmType->code,
+            'amount' => 1000.25,
+            'funding_source' => 'none',
+            'entered_by' => $this->admin->id,
+        ])['transaction'];
+        [, $singleQueryCount] = $loadOverview();
+        $amounts = [$first->id => 1000.25];
+
+        for ($index = 1; $index < 40; $index++) {
+            $amount = 1000.25 + $index;
+            $transaction = $this->dailyLedgerService->recordEntry([
+                'shop_id' => $this->sana->id,
+                'business_date' => $businessDate,
+                'entry_type_code' => $this->paytmType->code,
+                'amount' => $amount,
+                'funding_source' => 'none',
+                'entered_by' => $this->admin->id,
+            ])['transaction'];
+            $amounts[$transaction->id] = $amount;
+        }
+        $card = $this->dailyLedgerService->recordEntry([
+            'shop_id' => $this->sana->id,
+            'business_date' => $businessDate,
+            'entry_type_code' => $this->cardType->code,
+            'amount' => 2500.75,
+            'funding_source' => 'none',
+            'entered_by' => $this->admin->id,
+        ])['transaction'];
+
+        [$populatedResponse, $populatedQueryCount] = $loadOverview();
+        $collections = collect($populatedResponse->viewData('dailySettlement')['collections'])->keyBy('id');
+        $this->assertCount(41, $collections);
+        foreach ($amounts as $id => $amount) {
+            $collection = $collections[$id];
+            $this->assertSame($amount, $collection['amount']);
+            $this->assertSame($amount, $collection['base_collection_amount']);
+            $this->assertSame(round($amount + 50.25, 2), $collection['expected_bank_amount']);
+            $this->assertSame(75.25, $collection['plus_adjustments']);
+            $this->assertSame(25.00, $collection['minus_adjustments']);
+            $this->assertSame(50.25, $collection['adjustment_total']);
+            $this->assertSame(['Bank Bonus' => 75.25, 'Bank Fee' => 25.00], collect($collection['adjustments_detail'])->pluck('amount', 'label')->all());
+        }
+        $this->assertSame(2500.75, $collections[$card->id]['expected_bank_amount']);
+        $this->assertSame(0.00, $collections[$card->id]['adjustment_total']);
+        $this->assertSame([], $collections[$card->id]['adjustments_detail']);
+
+        $this->assertLessThanOrEqual(145, $emptyQueryCount, "Empty overview executed {$emptyQueryCount} queries.");
+        $this->assertLessThanOrEqual(160, $populatedQueryCount, "Populated overview executed {$populatedQueryCount} queries.");
+        $this->assertLessThanOrEqual(15, $populatedQueryCount - $emptyQueryCount, "Query growth from 0 to 41 rows: {$emptyQueryCount} to {$populatedQueryCount}.");
+        $this->assertLessThanOrEqual(3, $populatedQueryCount - $singleQueryCount, "Query growth from 1 to 41 rows: {$singleQueryCount} to {$populatedQueryCount}.");
     }
 
-    public function test_shop_monthly_page_renders_daily_summary_rows_and_open_day_details_action(): void
+    public function test_monthly_workspace_preserves_summaries_and_selected_day_navigation(): void
     {
         $month = '2026-08';
 
@@ -381,41 +481,46 @@ class CashbookShopDayCollectionPageTest extends TestCase
         $this->reconciliationService->verifyPendingShopCollection($stmtPaytm, $this->admin->id);
 
         // 1. Visit Monthly Shop Page (no date parameter)
-        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', [
+        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', [
             'shop' => $this->sanaProfile->slug,
             'month' => $month,
         ]));
 
         $response->assertOk()
-            ->assertViewIs('admin.cashbook.shops.show')
-            ->assertSee('Daily Settlement Summaries')
+            ->assertViewIs('admin.cashbook.shops.overview')
+            ->assertSee('Shop Summary')
             ->assertSee('August 2026')
-            ->assertSee('Month Collections')
-            ->assertSee('₹45,000.00') // Total month collections
-            ->assertSee('₹20,000.00') // Company Received
-            ->assertSee('₹10,000.00') // Pending Acceptance
-            ->assertSee('₹15,000.00') // Pending Verification
-            ->assertSee('10 Aug 2026')
-            ->assertSee('11 Aug 2026')
-            ->assertSee('12 Aug 2026')
-            ->assertSee('Open Day Details');
+            ->assertSee('Configured Period Values')
+            ->assertSee('₹45,000.00')
+            ->assertSee('₹20,000.00')
+            ->assertSee('Apply Day');
+        $this->assertSame('month', $response->viewData('periodMode'));
+        $this->assertSame('2026-08-01', $response->viewData('periodStart'));
+        $this->assertSame('2026-08-31', $response->viewData('periodEnd'));
+        $monthly = $response->viewData('monthlyData');
+        $this->assertSame(45000.0, $monthly['summary']['total_collections']);
+        $this->assertSame(20000.0, $monthly['summary']['company_received']);
+        $this->assertSame(10000.0, $monthly['summary']['pending_acceptance']);
+        $this->assertSame(15000.0, $monthly['summary']['pending_verification']);
+        $this->assertSame(['2026-08-12', '2026-08-11', '2026-08-10'], array_column($monthly['days'], 'business_date'));
 
-        // Check Open Day Details URL for 2026-08-12
-        $expectedDayUrl = route('admin.cashbook.shop.show', [
+        $dayResponse = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', [
             'shop' => $this->sanaProfile->slug,
+            'month' => $month,
+            'period_mode' => 'day',
             'date' => '2026-08-12',
-        ]);
-        $response->assertSee($expectedDayUrl);
-
-        // 2. Open Day Details for 2026-08-12
-        $dayResponse = $this->actingAs($this->admin)->get($expectedDayUrl);
+        ]));
         $dayResponse->assertOk()
-            ->assertSee('Shop Position')
-            ->assertSee('Month Summary')
+            ->assertSee('Current Position')
+            ->assertSee('12 Aug 2026')
             ->assertSee('₹20,000.00');
+        $this->assertSame('day', $dayResponse->viewData('periodMode'));
+        $this->assertSame('2026-08-12', $dayResponse->viewData('periodStart'));
+        $this->assertSame('2026-08-12', $dayResponse->viewData('periodEnd'));
+        $this->assertSame(20000.0, $dayResponse->viewData('dailySettlement')['company_receipt_status']['verified_received']);
     }
 
-    public function test_review_collections_renders_exact_collection_entries_and_data(): void
+    public function test_operations_preserve_exact_collection_entries_and_mapping_data(): void
     {
         $businessDate = '2026-08-11';
 
@@ -477,24 +582,31 @@ class CashbookShopDayCollectionPageTest extends TestCase
             'entered_by' => $this->admin->id,
         ]);
 
-        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', [
+        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', [
             'shop' => $this->sanaProfile->slug,
             'date' => $businessDate,
         ]));
 
         $response->assertOk()
-            ->assertSee('Review Collections (5)')
-            ->assertSee('₹26,296.00')
-            ->assertSee('₹7,636.00')
-            ->assertSee('₹4,300.00')
-            ->assertSee('₹600.00')
-            ->assertSee('₹350.00')
-            ->assertSee('Destination: <span class="font-bold text-slate-700">Kotak Bank</span>', false)
-            ->assertSee('Destination account not configured')
-            ->assertSee('masterAcceptanceCheckbox')
-            ->assertSee(':value="'.$txPaytm['transaction']->id.'"', false)
-            ->assertSee(':value="'.$txCard['transaction']->id.'"', false)
-            ->assertSee('x-model.number="selectedIds"', false);
+            ->assertSee('Operations')
+            ->assertSee('Open Payments')
+            ->assertSee('Payments &amp; Allocation', false)
+            ->assertSee(route('admin.cashbook.shop.history.payments', ['shop' => $this->sanaProfile->slug, 'month' => '2026-08']));
+        $collections = collect($response->viewData('dailySettlement')['collections'])->keyBy('id');
+        $this->assertCount(5, $collections);
+        foreach ([[$txPaytm, 26296.0], [$txCard, 7636.0], [$txCash, 4300.0], [$txCp, 600.0], [$txSalary, 350.0]] as [$entry, $amount]) {
+            $collection = $collections[$entry['transaction']->id];
+            $this->assertSame($amount, $collection['amount']);
+            $this->assertTrue($collection['can_accept']);
+            $this->assertFalse($collection['can_verify']);
+            $this->assertFalse($collection['is_received']);
+        }
+        $this->assertSame('Kotak Bank', $collections[$txPaytm['transaction']->id]['destination_account_name']);
+        $this->assertSame($this->kotakBank->id, $collections[$txPaytm['transaction']->id]['destination_account_id']);
+        $this->assertSame('Destination account not configured', $collections[$txCp['transaction']->id]['verification_block_reason']);
+        $this->assertSame('Destination account not configured', $collections[$txSalary['transaction']->id]['verification_block_reason']);
+        $this->assertSame(39182.0, $collections->sum('amount'));
+        $this->assertSame(38582.0, $response->viewData('dailySettlement')['gross_sales']);
     }
 
     public function test_accept_selected_day_entries_submits_only_chosen_ids_and_updates_status(): void

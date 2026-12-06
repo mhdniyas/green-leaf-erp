@@ -148,6 +148,7 @@ class PurchaseCreditNoteVendorDashboardTest extends TestCase
             ->get(route('admin.cashbook.purchase-credit-notes.index', [
                 'supplier_id' => $this->vendorAlpha->id,
                 'status' => 'active',
+                'date_preset' => 'all_time',
             ]))
             ->assertOk()
             ->assertViewHas('selectedSupplier', fn (?array $s): bool => ($s['id'] ?? null) === $this->vendorAlpha->id)

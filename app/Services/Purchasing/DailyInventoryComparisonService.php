@@ -57,8 +57,18 @@ class DailyInventoryComparisonService
      */
     public function clearRequestCache(): void
     {
-        $this->comparisonRowsCache = [];
-        $this->managerSummaryCache = [];
+        if (! app()->bound('request')) {
+            return;
+        }
+        $request = app('request');
+        if (! $request instanceof Request) {
+            return;
+        }
+        foreach (array_keys($request->attributes->all()) as $key) {
+            if (str_starts_with($key, 'comp_rows_') || str_starts_with($key, 'mgr_sum_')) {
+                $request->attributes->remove($key);
+            }
+        }
     }
 
     /**
@@ -105,6 +115,7 @@ class DailyInventoryComparisonService
                         ->orWhereNull('receipt_type');
                 })
                     ->where('status', '!=', 'cancelled')
+                    ->billReconciliationEligible()
                     ->where(function (Builder $dq) use ($date): void {
                         $dq->whereHas('businessDay', fn (Builder $bdq) => $bdq->whereDate('business_date', $date))
                             ->orWhere(function (Builder $sub) use ($date): void {
@@ -648,6 +659,7 @@ class DailyInventoryComparisonService
                         ->orWhereNull('receipt_type');
                 })
                     ->where('status', '!=', 'cancelled')
+                    ->billReconciliationEligible()
                     ->where(function (Builder $dq) use ($date): void {
                         $dq->whereHas('businessDay', fn (Builder $bdq) => $bdq->whereDate('business_date', $date))
                             ->orWhere(function (Builder $sub) use ($date): void {
@@ -866,6 +878,8 @@ class DailyInventoryComparisonService
                 }
             }
         });
+
+        $this->clearRequestCache();
 
         // Recompute rows to get current pending count
         $updatedRows = $this->buildComparisonRows($date, $warehouseId, $authorizedWarehouseIds);
@@ -1168,6 +1182,7 @@ class DailyInventoryComparisonService
                         ->orWhereNull('receipt_type');
                 })
                     ->where('status', '!=', 'cancelled')
+                    ->billReconciliationEligible()
                     ->where(function (Builder $dq) use ($date): void {
                         $dq->whereHas('businessDay', fn (Builder $bdq) => $bdq->whereDate('business_date', $date))
                             ->orWhere(function (Builder $sub) use ($date): void {

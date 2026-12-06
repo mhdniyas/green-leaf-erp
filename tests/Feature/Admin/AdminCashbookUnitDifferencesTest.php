@@ -129,8 +129,8 @@ class AdminCashbookUnitDifferencesTest extends TestCase
             'bill_status' => 'bill_pending',
             'receipt_type' => 'warehouse_advance',
             'received_by' => $this->adminUser->id,
-            'received_at' => now()->subDay(),
-            'approved_at' => now()->subDay(),
+            'received_at' => now(),
+            'approved_at' => now(),
             'approved_by' => $this->adminUser->id,
         ]);
 
@@ -190,7 +190,7 @@ class AdminCashbookUnitDifferencesTest extends TestCase
         $this->assertEquals(0, $plan['summary']['skipped_bills']);
     }
 
-    public function test_unsupported_unit_difference_is_skipped_by_auto_match_and_appears_in_unit_differences_tab(): void
+    public function test_unsupported_unit_difference_is_skipped_and_flagged_in_comparison_report(): void
     {
         // 1. Advance GRN for Tomato in KG
         $advGrn = GoodsReceived::create([
@@ -202,8 +202,8 @@ class AdminCashbookUnitDifferencesTest extends TestCase
             'bill_status' => 'bill_pending',
             'receipt_type' => 'warehouse_advance',
             'received_by' => $this->adminUser->id,
-            'received_at' => now()->subDay(),
-            'approved_at' => now()->subDay(),
+            'received_at' => now(),
+            'approved_at' => now(),
             'approved_by' => $this->adminUser->id,
         ]);
 
@@ -237,6 +237,24 @@ class AdminCashbookUnitDifferencesTest extends TestCase
             'total_price' => 1000.0,
         ]);
 
+        $bill = GoodsReceived::factory()->create([
+            'warehouse_id' => $this->warehouseA->id,
+            'purchase_order_id' => $po->id,
+            'receipt_type' => 'normal_purchase',
+            'bill_status' => 'bill_available',
+            'status' => 'approved',
+            'received_at' => now(),
+        ]);
+        $bill->items()->create([
+            'purchase_order_item_id' => $poItem->id,
+            'product_id' => $this->tomato->id,
+            'received_qty' => 10,
+            'received_unit' => 'box',
+            'variance' => 0,
+            'unit_price' => 100,
+            'total_price' => 1000,
+        ]);
+
         // 3. Auto clear should skip with reason unit_difference_requires_manual_review
         $planService = app(AutoAdvanceClearPlanningService::class);
         $plan = $planService->buildAutoClearPlan($this->warehouseA->id, $this->adminUser->id);
@@ -248,17 +266,18 @@ class AdminCashbookUnitDifferencesTest extends TestCase
         // 4. Check Web page Unit Differences Tab
         $response = $this->actingAs($this->adminUser)
             ->get(route('admin.cashbook.inventory', [
-                'tab' => 'unit_differences',
                 'warehouse_id' => $this->warehouseA->id,
             ]));
 
         $response->assertOk();
-        $response->assertViewHas('summary', fn ($summary) => ($summary['unit_differences_count'] ?? 0) >= 1);
-        $response->assertSee('PO-DIFF-001');
+        $response->assertViewHas('summary', fn ($summary) => $summary['unit_fix_count'] === 1);
+        $row = $response->viewData('rows')->firstWhere('product_id', $this->tomato->id);
+        $this->assertTrue($row['unit_mismatch']);
+        $this->assertSame('fix_unit', $row['action_type']);
         $response->assertSee('Tomato Hybrid');
         $response->assertSee('box');
         $response->assertSee('kg');
-        $response->assertSee('Resolve');
+        $response->assertSee('Fix Unit');
     }
 
     public function test_manual_resolution_can_match_partial_quantity_and_recalculates_remaining(): void
@@ -273,8 +292,8 @@ class AdminCashbookUnitDifferencesTest extends TestCase
             'bill_status' => 'bill_pending',
             'receipt_type' => 'warehouse_advance',
             'received_by' => $this->adminUser->id,
-            'received_at' => now()->subDay(),
-            'approved_at' => now()->subDay(),
+            'received_at' => now(),
+            'approved_at' => now(),
             'approved_by' => $this->adminUser->id,
         ]);
 
@@ -359,8 +378,8 @@ class AdminCashbookUnitDifferencesTest extends TestCase
             'bill_status' => 'bill_pending',
             'receipt_type' => 'warehouse_advance',
             'received_by' => $this->adminUser->id,
-            'received_at' => now()->subDay(),
-            'approved_at' => now()->subDay(),
+            'received_at' => now(),
+            'approved_at' => now(),
             'approved_by' => $this->adminUser->id,
         ]);
 
@@ -418,7 +437,7 @@ class AdminCashbookUnitDifferencesTest extends TestCase
         ]);
 
         // PO updated to received
-        $this->assertEquals(POStatus::Received->value, $po->fresh()->status->value);
+        $this->assertEquals(POStatus::Closed->value, $po->fresh()->status->value);
 
         // Advance updated to bill_available (closed)
         $this->assertEquals('bill_available', $advGrn->fresh()->bill_status);
@@ -442,8 +461,8 @@ class AdminCashbookUnitDifferencesTest extends TestCase
             'bill_status' => 'bill_pending',
             'receipt_type' => 'warehouse_advance',
             'received_by' => $this->adminUser->id,
-            'received_at' => now()->subDay(),
-            'approved_at' => now()->subDay(),
+            'received_at' => now(),
+            'approved_at' => now(),
             'approved_by' => $this->adminUser->id,
         ]);
 
@@ -537,8 +556,8 @@ class AdminCashbookUnitDifferencesTest extends TestCase
             'bill_status' => 'bill_pending',
             'receipt_type' => 'warehouse_advance',
             'received_by' => $this->adminUser->id,
-            'received_at' => now()->subDay(),
-            'approved_at' => now()->subDay(),
+            'received_at' => now(),
+            'approved_at' => now(),
             'approved_by' => $this->adminUser->id,
         ]);
 
@@ -580,7 +599,6 @@ class AdminCashbookUnitDifferencesTest extends TestCase
         // Check unit differences endpoint / tab returns this line
         $response = $this->actingAs($this->adminUser)
             ->get(route('admin.cashbook.inventory', [
-                'tab' => 'unit_differences',
                 'warehouse_id' => $this->warehouseA->id,
             ]));
 
@@ -601,8 +619,8 @@ class AdminCashbookUnitDifferencesTest extends TestCase
             'bill_status' => 'bill_pending',
             'receipt_type' => 'warehouse_advance',
             'received_by' => $this->adminUser->id,
-            'received_at' => now()->subDay(),
-            'approved_at' => now()->subDay(),
+            'received_at' => now(),
+            'approved_at' => now(),
             'approved_by' => $this->adminUser->id,
         ]);
 
@@ -684,7 +702,7 @@ class AdminCashbookUnitDifferencesTest extends TestCase
             ],
         ]);
 
-        $this->assertEquals(POStatus::Received->value, $po->fresh()->status->value);
+        $this->assertEquals(POStatus::Closed->value, $po->fresh()->status->value);
         $this->assertEquals('bill_available', $advGrn->fresh()->bill_status);
     }
 
@@ -701,8 +719,8 @@ class AdminCashbookUnitDifferencesTest extends TestCase
             'bill_status' => 'bill_pending',
             'receipt_type' => 'warehouse_advance',
             'received_by' => $this->adminUser->id,
-            'received_at' => now()->subDay(),
-            'approved_at' => now()->subDay(),
+            'received_at' => now(),
+            'approved_at' => now(),
             'approved_by' => $this->adminUser->id,
         ]);
 
@@ -762,8 +780,8 @@ class AdminCashbookUnitDifferencesTest extends TestCase
             'bill_status' => 'bill_pending',
             'receipt_type' => 'warehouse_advance',
             'received_by' => $this->adminUser->id,
-            'received_at' => now()->subDay(),
-            'approved_at' => now()->subDay(),
+            'received_at' => now(),
+            'approved_at' => now(),
             'approved_by' => $this->adminUser->id,
         ]);
 

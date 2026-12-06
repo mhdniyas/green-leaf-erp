@@ -404,6 +404,8 @@ class CompanyMoneyPositionService
             ->get()
             ->keyBy('reference_id');
 
+        $expectedAdjustmentsByEntryType = [];
+
         foreach ($transactions as $tx) {
             $code = (string) ($tx->entryType?->code ?: ($tx->entry_type_code ?? ''));
             $category = (string) ($tx->entryType?->category ?: ($tx->direction ?? ''));
@@ -504,12 +506,15 @@ class CompanyMoneyPositionService
                 $hasRules = $rulesForType->isNotEmpty();
                 $dailyAdjsForType = $dailyBankAdjustments->get($entryTypeId, collect())->keyBy('rule_id');
 
-                $resolvedExpected = $this->expectedAmountService->resolve(
+                $resolvedAdjustments = $expectedAdjustmentsByEntryType[$entryTypeId] ??= $this->expectedAmountService->resolve(
                     (int) $tx->shop_id,
                     $businessDate,
                     $entryTypeId,
-                    (float) $tx->amount
+                    0.0
                 );
+                $resolvedExpected = $resolvedAdjustments;
+                $resolvedExpected['base_amount'] = round((float) $tx->amount, 2);
+                $resolvedExpected['expected_amount'] = round($resolvedExpected['base_amount'] + $resolvedAdjustments['adjustment_total'], 2);
 
                 $rulesConfigured = $rulesForType->map(function ($r) use ($dailyAdjsForType) {
                     $existingDaily = $dailyAdjsForType->get($r->id);

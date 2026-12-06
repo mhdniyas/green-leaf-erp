@@ -34,6 +34,7 @@ use Tests\TestCase;
 
 class HistoricalStockInvarianceTest extends TestCase
 {
+    use AssertsRetiredStockWrites;
     use RefreshDatabase;
 
     private User $user;
@@ -424,15 +425,14 @@ class HistoricalStockInvarianceTest extends TestCase
         $this->artisan('inventory:backfill-historical-ledger --dry-run')->assertSuccessful();
         $this->assertEquals(1, StockMovement::count());
 
-        // Real run repairs Dec 3 (100 kg) and Dec 4 (60 U + 40 A = 100 kg)
-        $this->artisan('inventory:backfill-historical-ledger')->assertSuccessful();
-        $this->assertEquals(100.0, $this->stockRepo->currentStockForProduct($this->product->id, $this->warehouse->id, '2026-12-03'));
-        $this->assertEquals(60.0, $this->stockRepo->stockForProductAndGrade($this->product->id, ProductGrade::Unsorted, $this->warehouse->id, '2026-12-04'));
-        $this->assertEquals(40.0, $this->stockRepo->stockForProductAndGrade($this->product->id, ProductGrade::GradeA, $this->warehouse->id, '2026-12-04'));
-
-        // Re-run creates 0 duplicates
-        $countAfterFirst = StockMovement::count();
-        $this->artisan('inventory:backfill-historical-ledger')->assertSuccessful();
-        $this->assertEquals($countAfterFirst, StockMovement::count());
+        $beforeReports = [
+            $this->stockRepo->currentStockForProduct($this->product->id, $this->warehouse->id, '2026-12-03'),
+            $this->stockRepo->currentStockForProduct($this->product->id, $this->warehouse->id, '2026-12-04'),
+        ];
+        $this->assertRetiredStockCommand('inventory:backfill-historical-ledger');
+        $this->assertSame($beforeReports, [
+            $this->stockRepo->currentStockForProduct($this->product->id, $this->warehouse->id, '2026-12-03'),
+            $this->stockRepo->currentStockForProduct($this->product->id, $this->warehouse->id, '2026-12-04'),
+        ]);
     }
 }

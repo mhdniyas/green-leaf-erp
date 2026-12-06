@@ -117,22 +117,29 @@ class AdminCashbookInventoryAcceptPendingBillsTest extends TestCase
 
         $response->assertOk();
         $response->assertJsonPath('status', 'success');
-        $response->assertJsonPath('data.warehouse_id', $this->warehouseA->id);
-        $response->assertJsonPath('data.total_bills', 3);
-        $this->assertEquals(350.0, $response->json('data.total_qty'));
+        $detailsByDate = [];
+        foreach (['2026-09-08', '2026-09-09'] as $date) {
+            $details = $this->getJson(route('admin.cashbook.inventory.pending-bills-day-details', [
+                'warehouse_id' => $this->warehouseA->id,
+                'date' => $date,
+            ]))->assertOk();
+            $detailsByDate[$date] = collect($details->json('data.bills'));
+        }
+        $this->assertSame(3, $detailsByDate['2026-09-08']->count() + $detailsByDate['2026-09-09']->count());
+        $this->assertEquals(350.0, $detailsByDate['2026-09-08']->sum('qty') + $detailsByDate['2026-09-09']->sum('qty'));
+        $this->assertEquals(150.0, $detailsByDate['2026-09-08']->sum('qty'));
+        $this->assertEquals(200.0, $detailsByDate['2026-09-09']->sum('qty'));
 
         $days = $response->json('data.days');
         $this->assertCount(2, $days);
 
         $day09 = collect($days)->firstWhere('date', '2026-09-09');
         $this->assertNotNull($day09);
-        $this->assertSame(1, $day09['bill_count']);
-        $this->assertEquals(200.0, $day09['total_qty']);
+        $this->assertSame(1, $day09['pending_count']);
 
         $day08 = collect($days)->firstWhere('date', '2026-09-08');
         $this->assertNotNull($day08);
-        $this->assertSame(2, $day08['bill_count']);
-        $this->assertEquals(150.0, $day08['total_qty']);
+        $this->assertSame(2, $day08['pending_count']);
     }
 
     public function test_pending_bills_day_details_returns_line_items_for_expanded_date(): void
@@ -154,13 +161,13 @@ class AdminCashbookInventoryAcceptPendingBillsTest extends TestCase
         $this->assertSame($grn->grn_number, $bills[0]['grn_number']);
         $this->assertSame('Test Supplier', $bills[0]['supplier_name']);
         $this->assertEquals(120.0, $bills[0]['qty']);
-        $this->assertSame('Pending Approval', $bills[0]['status']);
+        $this->assertSame('Pending Receive', $bills[0]['status']);
     }
 
-    public function test_accept_pending_bills_approves_selected_dates_and_returns_auto_match_preview(): void
+    public function test_accept_pending_bills_receives_selected_dates_and_returns_remaining_match_preview(): void
     {
         // 1. Create open Advance in Warehouse A for Tomato (100 kg)
-        $this->createConfirmedAdvanceGrn($this->warehouseA, $this->tomato, 100.0, '2026-09-05');
+        $this->createConfirmedAdvanceGrn($this->warehouseA, $this->tomato, 100.0, '2026-09-08');
 
         // 2. Create pending bills: 2 on 2026-09-08 (50 kg each), 1 on 2026-09-09 (80 kg)
         $grn1 = $this->createPendingBillGrn($this->warehouseA, $this->tomato, 50.0, '2026-09-08');
@@ -196,12 +203,13 @@ class AdminCashbookInventoryAcceptPendingBillsTest extends TestCase
         // Verify Auto Match Preview was computed and returned
         $preview = $response->json('data.auto_match_preview');
         $this->assertNotNull($preview);
-        // The two 50kg bills on 2026-09-08 match the 100kg open advance exactly
-        $this->assertSame(2, $preview['matchable_with_advances']);
-        $this->assertSame(1, $preview['advances_that_can_fully_clear']);
+        // Canonical approval has already reconciled the same-day advance.
+        $this->assertSame(0, $preview['matchable_with_advances']);
+        $this->assertSame(0, $preview['advances_that_can_fully_clear']);
 
-        // Verify Auto Match did NOT execute automatically (Advance remains open)
-        $this->assertSame('bill_pending', GoodsReceived::where('receipt_type', 'warehouse_advance')->first()->bill_status);
+        $this->assertEquals(100.0, (float) AdvanceReceiveMatch::sum('base_qty'));
+        $this->assertSame('bill_available', GoodsReceived::where('receipt_type', 'warehouse_advance')->first()->bill_status);
+        $this->assertEquals(100.0, (float) StockBatch::where('warehouse_id', $this->warehouseA->id)->sum('total_kg'));
     }
 
     public function test_pending_bill_10kg_no_advance_approves_and_receives_adding_10kg_to_inventory(): void
@@ -598,7 +606,7 @@ class AdminCashbookInventoryAcceptPendingBillsTest extends TestCase
             'po_number' => 'PO-TEST-'.uniqid(),
             'supplier_id' => $this->supplier->id,
             'warehouse_id' => $warehouse->id,
-            'destination_shop_id' => $this->shop->id,
+            'destination_shop_id' => null,
             'status' => POStatus::SentToSupplier,
             'order_date' => Carbon::parse($date),
             'total_amount' => $qty * 10,

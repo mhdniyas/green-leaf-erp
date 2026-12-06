@@ -16,11 +16,12 @@ use App\Models\User;
 use App\Models\Warehouse;
 use Database\Seeders\RolePermissionSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
-use Spatie\Activitylog\Models\Activity;
+use Tests\Feature\Inventory\AssertsRetiredStockWrites;
 use Tests\TestCase;
 
 class RepairCrossDateMatchesCommandTest extends TestCase
 {
+    use AssertsRetiredStockWrites;
     use RefreshDatabase;
 
     protected User $admin;
@@ -227,32 +228,7 @@ class RepairCrossDateMatchesCommandTest extends TestCase
         ]);
 
         // Execute Apply
-        $this->artisan('purchasing:repair-cross-date-matches --apply')
-            ->expectsOutputToContain('Safe reversed:               1')
-            ->expectsOutputToContain('Bill stock restored:         3')
-            ->expectsOutputToContain('Advance stock changed:       0')
-            ->assertSuccessful();
+        $this->assertRetiredStockCommand('purchasing:repair-cross-date-matches --apply');
 
-        // 1. Cross-date match is deleted
-        $this->assertDatabaseMissing('advance_receive_matches', ['id' => $crossMatch->id]);
-
-        // 2. Same-day match remains intact
-        $this->assertDatabaseHas('advance_receive_matches', ['id' => $sameDayMatch->id]);
-
-        // 3. Bill StockBatch is restored by 3 kg (0 -> 3)
-        $this->assertEquals(3.00, $billBatch->fresh()->total_kg);
-
-        // 4. Advance StockBatch remains untouched at 18 kg
-        $this->assertEquals(18.00, $advBatch->fresh()->total_kg);
-
-        // 5. Activity log was created
-        $this->assertDatabaseHas('activity_log', [
-            'description' => "Reversed cross-date match #{$crossMatch->id} (2026-09-01 -> 2026-09-02) and restored 3 kg to Bill StockBatch",
-        ]);
-
-        // 6. Running again is idempotent (finds 0 cross-date matches)
-        $this->artisan('purchasing:repair-cross-date-matches --dry-run')
-            ->expectsOutputToContain('Found 0 cross-date match records')
-            ->assertSuccessful();
     }
 }

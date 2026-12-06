@@ -162,7 +162,7 @@ class HRExceptionApprovalTest extends TestCase
 
         $this->assertSame('approved', $reviewed->status);
         $this->assertEquals(12000.0, (float) $reviewed->approved_amount);
-        $this->assertSame('sales_income', $reviewed->fund_source);
+        $this->assertSame('sales', $reviewed->fund_source);
         $this->assertNotNull($reviewed->shop_staff_payment_id);
         $this->assertNull($reviewed->payroll_payment_id);
         $this->assertIsArray($reviewed->review_snapshot);

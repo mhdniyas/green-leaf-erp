@@ -15,6 +15,7 @@ use App\Models\Supplier;
 use App\Models\User;
 use App\Models\Warehouse;
 use Database\Seeders\RolePermissionSeeder;
+use Dom\HTMLDocument;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Str;
@@ -242,7 +243,7 @@ class AdminCashbookInventoryWarehouseSwitchingTest extends TestCase
         $resFruit->assertDontSee('PO-VEG-PENDING-01');
     }
 
-    public function test_warehouse_preserves_across_tab_and_date_links(): void
+    public function test_warehouse_preserves_across_report_date_and_export_links(): void
     {
         $response = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
             'tab' => 'daily_inventory',
@@ -252,18 +253,19 @@ class AdminCashbookInventoryWarehouseSwitchingTest extends TestCase
 
         $response->assertOk();
 
-        // Check that tab links contain warehouse_id
-        $response->assertSee('warehouse_id='.$this->vegetableWarehouse->id);
-        $response->assertSee('tab=current_inventory');
-        $response->assertSee('tab=receive_bills');
-        $response->assertSee('tab=stock_without_bill');
-        $response->assertSee('tab=shop_returns');
-        $response->assertSee('tab=damage');
-        $response->assertSee('tab=physical_check');
-
-        // Check that date navigation links contain warehouse_id
-        $response->assertSee('date=2026-09-07');
-        $response->assertSee('date=2026-09-09');
+        $response->assertViewHas('selectedWarehouseId', $this->vegetableWarehouse->id);
+        $response->assertViewHas('date', '2026-09-08');
+        $document = HTMLDocument::createFromString($response->getContent(), LIBXML_NOERROR);
+        foreach (['2026-09-07', '2026-09-09'] as $date) {
+            $links = $document->querySelectorAll('a[href*="date='.$date.'"]');
+            $this->assertGreaterThan(0, $links->count());
+            foreach ($links as $link) {
+                parse_str(parse_url($link->getAttribute('href'), PHP_URL_QUERY), $query);
+                $this->assertSame((string) $this->vegetableWarehouse->id, $query['warehouse_id']);
+            }
+        }
+        $response->assertSee(':href="exportPdfUrl"', false);
+        $response->assertSee(':href="printUrl"', false);
     }
 
     private function createPhysicalBatch(Product $product, Warehouse $warehouse, float $qtyKg, string $date, ?GoodsReceived $grn = null): StockBatch

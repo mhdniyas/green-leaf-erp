@@ -520,6 +520,7 @@ class PurchaserCashMovementLedgerTest extends TestCase
             'purchaser' => $this->purchaser->public_uuid,
             'period' => 'month',
             'tab' => 'funding',
+            'month' => '2026-08',
         ]));
 
         $response->assertOk();
@@ -558,6 +559,7 @@ class PurchaserCashMovementLedgerTest extends TestCase
             'purchaser' => $this->purchaser->public_uuid,
             'period' => 'month',
             'tab' => 'funding',
+            'month' => '2026-08',
         ]));
 
         $response->assertOk();

@@ -42,6 +42,7 @@ class VendorSettlementAdminReversalTest extends TestCase
     {
         return PurchaseInvoice::factory()->create([
             'supplier_id' => $this->supplier->id,
+            'status' => 'pending',
             'amount' => $amount,
             'discount_amount' => $discount,
             'paid_amount' => 0.0,

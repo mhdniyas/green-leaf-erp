@@ -13,10 +13,12 @@ use App\Models\StockMovement;
 use App\Models\User;
 use App\Models\Warehouse;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\Feature\Inventory\AssertsRetiredStockWrites;
 use Tests\TestCase;
 
 class RepairWarehouseAdvanceConfirmationCommandTest extends TestCase
 {
+    use AssertsRetiredStockWrites;
     use RefreshDatabase;
 
     private Warehouse $warehouse1;
@@ -139,42 +141,11 @@ class RepairWarehouseAdvanceConfirmationCommandTest extends TestCase
         $initialMovementCount = StockMovement::count();
 
         // Run with --execute for warehouse 1
-        $this->artisan('purchasing:repair-warehouse-advance-confirmation', [
+        $this->assertRetiredStockCommand('purchasing:repair-warehouse-advance-confirmation', [
             '--warehouse' => $this->warehouse1->id,
             '--execute' => true,
-        ])
-            ->expectsOutputToContain('SUCCESS: Successfully confirmed 2 stock batches across 2 warehouse advances.')
-            ->assertExitCode(0);
+        ]);
 
-        // Verify warehouse 1 batches were confirmed
-        $freshBatch1 = $batch1->fresh();
-        $this->assertFalse((bool) $freshBatch1->warehouse_receive_pending);
-        $this->assertNotNull($freshBatch1->warehouse_confirmed_at);
-        $this->assertEquals($this->user->id, $freshBatch1->warehouse_confirmed_by);
-
-        $freshBatch2 = $batch2->fresh();
-        $this->assertFalse((bool) $freshBatch2->warehouse_receive_pending);
-
-        // Verify warehouse 2 batch was NOT modified
-        $this->assertTrue((bool) $batchWh2->fresh()->warehouse_receive_pending);
-
-        // Verify both warehouse 1 advances are now in openWarehouseAdvance
-        $this->assertTrue(GoodsReceived::openWarehouseAdvance($this->warehouse1->id)->whereKey($grn1->id)->exists());
-        $this->assertTrue(GoodsReceived::openWarehouseAdvance($this->warehouse1->id)->whereKey($grn2->id)->exists());
-        $this->assertFalse(GoodsReceived::openWarehouseAdvance($this->warehouse2->id)->whereKey($grnWh2->id)->exists());
-
-        // Inventory integrity: NO extra batches, NO extra movements, quantities unchanged
-        $this->assertEquals($initialBatchCount, StockBatch::count());
-        $this->assertEquals($initialBatchTotal, StockBatch::sum('total_kg'));
-        $this->assertEquals($initialMovementCount, StockMovement::count());
-
-        // IDEMPOTENCY: Rerunning the command finds 0 eligible batches and makes 0 changes
-        $this->artisan('purchasing:repair-warehouse-advance-confirmation', [
-            '--warehouse' => $this->warehouse1->id,
-            '--execute' => true,
-        ])
-            ->expectsOutputToContain('No unconfirmed stock batches found for approved warehouse advances in warehouse')
-            ->assertExitCode(0);
     }
 
     public function test_repair_command_ignores_non_advance_or_unapproved_receipts(): void
@@ -184,15 +155,10 @@ class RepairWarehouseAdvanceConfirmationCommandTest extends TestCase
         // 2. Draft/pending approval advance
         [$grnDraft, $batchDraft] = $this->createAdvanceWithPendingBatch($this->warehouse1, 60.0, 'warehouse_advance', 'draft');
 
-        $this->artisan('purchasing:repair-warehouse-advance-confirmation', [
+        $this->assertRetiredStockCommand('purchasing:repair-warehouse-advance-confirmation', [
             '--warehouse' => $this->warehouse1->id,
             '--execute' => true,
-        ])
-            ->expectsOutputToContain('No unconfirmed stock batches found')
-            ->assertExitCode(0);
+        ]);
 
-        // Neither batch was confirmed
-        $this->assertTrue((bool) $batchNormal->fresh()->warehouse_receive_pending);
-        $this->assertTrue((bool) $batchDraft->fresh()->warehouse_receive_pending);
     }
 }

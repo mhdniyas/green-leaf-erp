@@ -45,20 +45,19 @@ class StockWithoutBillTabTest extends TestCase
         ]);
     }
 
-    public function test_stock_without_bill_empty_returns_200(): void
+    public function test_legacy_stock_without_bill_query_shows_empty_current_report(): void
     {
         $response = $this->actingAs($this->admin)->get('/admin/cashbook/inventory?tab=stock_without_bill&date=2026-09-09');
 
-        $response->assertStatus(200);
-        $response->assertViewHas('tab', 'advance_pending');
-        $response->assertViewHas('unbilledAdvRows');
-        $response->assertViewHas('unbilledAdvGrns');
-        $response->assertViewHas('unbilledInventory');
-        $response->assertViewHas('openAdvances');
-        $response->assertViewHas('summary');
+        $response->assertOk()->assertViewIs('admin.cashbook.reports.inventory');
+        $this->assertTrue($response->viewData('rows')->isEmpty());
+        $this->assertSame('2026-09-09', $response->viewData('date'));
+        $this->assertSame(0.0, $response->viewData('summary')['total_advance_qty']);
+        $this->assertSame(0, $response->viewData('managerSummary')['advance_receives']['count']);
+        $this->assertArrayNotHasKey('tab', $response->original->getData());
     }
 
-    public function test_stock_without_bill_with_data_returns_200(): void
+    public function test_legacy_stock_without_bill_query_shows_current_advance_quantities(): void
     {
         $grn = GoodsReceived::factory()->create([
             'warehouse_id' => $this->warehouse1->id,
@@ -78,12 +77,17 @@ class StockWithoutBillTabTest extends TestCase
 
         $response = $this->actingAs($this->admin)->get('/admin/cashbook/inventory?tab=stock_without_bill&date=2026-09-09');
 
-        $response->assertStatus(200);
-        $response->assertViewHas('tab', 'advance_pending');
-        $this->assertNotEmpty($response->viewData('unbilledAdvGrns'));
+        $response->assertOk();
+        $row = $response->viewData('rows')->sole();
+        $this->assertSame($this->product->id, $row['product_id']);
+        $this->assertSame(50.0, $row['advance_qty']);
+        $this->assertSame(50.0, $row['unmatched_adv_qty']);
+        $this->assertSame(0.0, $row['bill_qty']);
+        $this->assertSame('none', $row['action_type']);
+        $this->assertSame($grn->id, $response->viewData('managerSummary')['advance_receives']['items'][0]['id']);
     }
 
-    public function test_stock_without_bill_warehouse_1_returns_200(): void
+    public function test_current_report_scopes_advance_to_first_warehouse(): void
     {
         $grn = GoodsReceived::factory()->create([
             'warehouse_id' => $this->warehouse1->id,
@@ -97,15 +101,28 @@ class StockWithoutBillTabTest extends TestCase
             'goods_received_id' => $grn->id,
             'product_id' => $this->product->id,
             'received_qty' => 10,
+            'received_unit' => 'KG',
         ]);
 
         $url = sprintf('/admin/cashbook/inventory?tab=stock_without_bill&date=2026-09-09&warehouse_id=%d', $this->warehouse1->id);
         $response = $this->actingAs($this->admin)->get($url);
 
-        $response->assertStatus(200);
+        $response->assertOk();
+        $this->assertSame($this->warehouse1->id, $response->viewData('selectedWarehouseId'));
+        $row = $response->viewData('rows')->sole();
+        $this->assertSame($this->product->id, $row['product_id']);
+        $this->assertSame(10.0, $row['advance_qty']);
+        $this->assertSame(10.0, $row['unmatched_adv_qty']);
+        $this->assertSame($grn->id, $response->viewData('managerSummary')['advance_receives']['items'][0]['id']);
+        $other = $this->actingAs($this->admin)->get(route('admin.cashbook.inventory', [
+            'date' => '2026-09-09',
+            'warehouse_id' => $this->warehouse2->id,
+        ]))->assertOk();
+        $this->assertTrue($other->viewData('rows')->isEmpty());
+        $this->assertSame(0, $other->viewData('managerSummary')['advance_receives']['count']);
     }
 
-    public function test_stock_without_bill_warehouse_2_returns_200(): void
+    public function test_current_report_scopes_advance_to_second_warehouse(): void
     {
         $grn = GoodsReceived::factory()->create([
             'warehouse_id' => $this->warehouse2->id,
@@ -119,17 +136,30 @@ class StockWithoutBillTabTest extends TestCase
             'goods_received_id' => $grn->id,
             'product_id' => $this->product->id,
             'received_qty' => 25,
+            'received_unit' => 'KG',
         ]);
 
         $url = sprintf('/admin/cashbook/inventory?tab=stock_without_bill&date=2026-09-09&warehouse_id=%d', $this->warehouse2->id);
         $response = $this->actingAs($this->admin)->get($url);
 
-        $response->assertStatus(200);
+        $response->assertOk();
+        $this->assertSame($this->warehouse2->id, $response->viewData('selectedWarehouseId'));
+        $row = $response->viewData('rows')->sole();
+        $this->assertSame($this->product->id, $row['product_id']);
+        $this->assertSame(25.0, $row['advance_qty']);
+        $this->assertSame(25.0, $row['unmatched_adv_qty']);
+        $this->assertSame($grn->id, $response->viewData('managerSummary')['advance_receives']['items'][0]['id']);
+        $other = $this->actingAs($this->admin)->get(route('admin.cashbook.inventory', [
+            'date' => '2026-09-09',
+            'warehouse_id' => $this->warehouse1->id,
+        ]))->assertOk();
+        $this->assertTrue($other->viewData('rows')->isEmpty());
+        $this->assertSame(0, $other->viewData('managerSummary')['advance_receives']['count']);
     }
 
-    public function test_stock_without_bill_historical_advance_records_returns_200(): void
+    public function test_current_report_keeps_historical_advance_and_incomplete_match_evidence(): void
     {
-        // 1. Advance with null received_at
+        // Historical advance received on an earlier business date.
         $grn1 = GoodsReceived::factory()->create([
             'warehouse_id' => $this->warehouse1->id,
             'receipt_type' => 'warehouse_advance',
@@ -139,7 +169,7 @@ class StockWithoutBillTabTest extends TestCase
             'created_at' => '2025-01-01 10:00:00',
         ]);
 
-        // 2. Item with missing unit / null received_unit
+        // Item quantity and unit remain available at the historical date.
         GoodsReceivedItem::factory()->create([
             'goods_received_id' => $grn1->id,
             'product_id' => $this->product->id,
@@ -179,7 +209,21 @@ class StockWithoutBillTabTest extends TestCase
 
         $response = $this->actingAs($this->admin)->get('/admin/cashbook/inventory?tab=stock_without_bill&date=2026-09-09');
 
-        $response->assertStatus(200);
-        $response->assertViewHas('tab', 'advance_pending');
+        $response->assertOk();
+        $this->assertTrue($response->viewData('rows')->isEmpty());
+        $this->assertSame(0.0, $response->viewData('summary')['total_advance_qty']);
+        $historical = $this->actingAs($this->admin)->get(route('admin.cashbook.inventory', [
+            'date' => '2025-01-01', 'warehouse_id' => $this->warehouse1->id,
+        ]))->assertOk();
+        $row = $historical->viewData('rows')->sole();
+        $this->assertSame(10.0, $row['advance_qty']);
+        $this->assertSame(10.0, $row['unmatched_adv_qty']);
+        $this->assertSame(0.0, $row['matched_bill_qty']);
+        $this->assertDatabaseHas('advance_receive_matches', [
+            'advance_goods_received_id' => $grn1->id,
+            'advance_goods_received_item_id' => null,
+            'bill_goods_received_item_id' => null,
+            'base_qty' => 2,
+        ]);
     }
 }

@@ -11,7 +11,6 @@ use App\Models\ShopDailyProductPrice;
 use App\Models\User;
 use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
-use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Schema;
 use InvalidArgumentException;
 use Tests\TestCase;
@@ -187,7 +186,7 @@ class ShopDailyProductPriceGradeTest extends TestCase
         $this->expectException(\RuntimeException::class);
         $this->expectExceptionMessage('Rollback aborted: Found 1 shop_daily_product_prices record(s) with non-Grade-A or NULL product_grade values.');
 
-        Artisan::call('migrate:rollback', ['--step' => 1]);
+        (require database_path('migrations/2026_11_04_161134_add_product_grade_to_shop_daily_product_prices_table.php'))->down();
     }
 
     public function test_migration_up_and_down_lifecycle_with_only_grade_a_records(): void
@@ -202,10 +201,10 @@ class ShopDailyProductPriceGradeTest extends TestCase
 
         $this->assertTrue(Schema::hasColumn('shop_daily_product_prices', 'product_grade'));
 
-        Artisan::call('migrate:rollback', ['--step' => 1]);
+        (require database_path('migrations/2026_11_04_161134_add_product_grade_to_shop_daily_product_prices_table.php'))->down();
         $this->assertFalse(Schema::hasColumn('shop_daily_product_prices', 'product_grade'));
 
-        Artisan::call('migrate');
+        (require database_path('migrations/2026_11_04_161134_add_product_grade_to_shop_daily_product_prices_table.php'))->up();
         $this->assertTrue(Schema::hasColumn('shop_daily_product_prices', 'product_grade'));
     }
 }

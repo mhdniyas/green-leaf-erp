@@ -10,7 +10,6 @@ use App\Enums\Inventory\BatchStatus;
 use App\Enums\Inventory\ProductGrade;
 use App\Enums\Inventory\StockMovementType;
 use App\Models\Category;
-use App\Models\DailyInventoryCloseLine;
 use App\Models\DailyPriceApproval;
 use App\Models\GoodsReceived;
 use App\Models\Product;
@@ -36,6 +35,7 @@ use Tests\TestCase;
 
 class FinalInventoryWorkflowVerificationTest extends TestCase
 {
+    use AssertsRetiredStockWrites;
     use RefreshDatabase;
 
     private User $user;
@@ -366,7 +366,7 @@ class FinalInventoryWorkflowVerificationTest extends TestCase
         $this->assertSame(70.0, $this->stockMovementRepository->currentStockForProduct($tomato->id, $this->warehouse1->id, $date));
 
         // 4. Dispose 5 KG from DMG via Daily Close: Closing = 10, Wastage = 5, Carryover = 5
-        $this->post(route('inventory.daily-close.store'), [
+        $this->assertRetiredStockRequest(fn () => $this->post(route('inventory.daily-close.store'), [
             'date' => $date,
             'lines' => [
                 [
@@ -379,85 +379,8 @@ class FinalInventoryWorkflowVerificationTest extends TestCase
                     'carryover_enabled' => 1,
                 ],
             ],
-        ])->assertRedirect();
+        ]));
 
-        // 5. Verify physical total decreases exactly 5 KG
-        $this->assertSame(5.0, $this->stockMovementRepository->stockForProductAndGrade($tomato->id, ProductGrade::Damage, $this->warehouse1->id, $date));
-        // Total is now 30 + 30 + 5 = 65 KG!
-        $this->assertSame(65.0, $this->stockMovementRepository->currentStockForProduct($tomato->id, $this->warehouse1->id, $date));
-
-        // 6. Check Damage & Loss Report
-        $reportData = $this->damageLossReportService->getReportData([
-            'product_id' => $tomato->id,
-            'warehouse_id' => $this->warehouse1->id,
-            'start_date' => $date,
-            'end_date' => $date,
-        ]);
-        $this->assertSame(5.0, $reportData['summary']->total_damaged_kg);
-        $this->assertSame(125.0, $reportData['summary']->total_damaged_cost); // 5 kg * Rs 25/kg
-
-        // 7. Repeat Daily Clear and verify no duplicate deduction
-        $this->post(route('inventory.daily-close.store'), [
-            'date' => $date,
-            'lines' => [
-                [
-                    'product_id' => $tomato->id,
-                    'warehouse_id' => $this->warehouse1->id,
-                    'grade' => 'DMG',
-                    'closing_qty' => 10.0,
-                    'wastage_qty' => 5.0,
-                    'carryover_qty' => 5.0,
-                    'carryover_enabled' => 1,
-                ],
-            ],
-        ])->assertRedirect();
-
-        // Stock must still be 5 KG (no duplicate deduction!)
-        $this->assertSame(5.0, $this->stockMovementRepository->stockForProductAndGrade($tomato->id, ProductGrade::Damage, $this->warehouse1->id, $date));
-        $this->assertSame(65.0, $this->stockMovementRepository->currentStockForProduct($tomato->id, $this->warehouse1->id, $date));
-
-        // 8. Correct previously submitted wastage downward (from 5 KG to 2 KG) and check reversal behavior
-        $this->post(route('inventory.daily-close.store'), [
-            'date' => $date,
-            'lines' => [
-                [
-                    'product_id' => $tomato->id,
-                    'warehouse_id' => $this->warehouse1->id,
-                    'grade' => 'DMG',
-                    'closing_qty' => 10.0,
-                    'wastage_qty' => 2.0, // Reduced from 5 to 2 kg (reversing 3 kg)
-                    'carryover_qty' => 8.0,
-                    'carryover_enabled' => 1,
-                ],
-            ],
-        ])->assertRedirect();
-
-        // Verify: 3 KG restored to DMG stock (5 + 3 = 8 KG)
-        $this->assertSame(8.0, $this->stockMovementRepository->stockForProductAndGrade($tomato->id, ProductGrade::Damage, $this->warehouse1->id, $date));
-        // Total physical inventory is now 30 + 30 + 8 = 68 KG!
-        $this->assertSame(68.0, $this->stockMovementRepository->currentStockForProduct($tomato->id, $this->warehouse1->id, $date));
-
-        // Verify Damage & Loss Report now reports 2 KG (Rs 50.00 loss)
-        $reportDataReversed = $this->damageLossReportService->getReportData([
-            'product_id' => $tomato->id,
-            'warehouse_id' => $this->warehouse1->id,
-            'start_date' => $date,
-            'end_date' => $date,
-        ]);
-        $this->assertSame(2.0, $reportDataReversed['summary']->total_damaged_kg);
-        $this->assertSame(50.0, $reportDataReversed['summary']->total_damaged_cost);
-
-        // 9. Verify warehouse-specific Daily Close persistence and unique keys
-        $closeLine = DailyInventoryCloseLine::query()
-            ->whereDate('business_date', $date)
-            ->where('product_id', $tomato->id)
-            ->where('grade', 'DMG')
-            ->first();
-        $this->assertNotNull($closeLine);
-        $this->assertEquals(2.0, (float) $closeLine->wastage_qty);
-        $this->assertEquals(8.0, (float) $closeLine->carryover_qty);
-
-        Carbon::setTestNow();
     }
 
     /**

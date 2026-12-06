@@ -291,7 +291,10 @@ class StaffSalarySyncBridgeTest extends TestCase
 
     public function test_missing_salary_mapping_skips_safely_without_guessing(): void
     {
-        // Bridge is NOT configured for Casio Salary
+        // Neither a bridge nor an enabled legacy salary category is configured.
+        ShopLedgerEntrySetting::query()->where('shop_id', $this->shopCasio->id)
+            ->whereHas('entryType', fn ($query) => $query->whereIn('code', ['salary', 'staff_advance', 'salary_advance']))
+            ->update(['enabled' => false]);
         $payment = ShopStaffPayment::query()->create([
             'shop_id' => $this->shopCasio->id,
             'employee_id' => $this->employee->id,

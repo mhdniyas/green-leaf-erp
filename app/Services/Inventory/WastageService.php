@@ -32,9 +32,18 @@ class WastageService
 
     public function record(WastageEntryData $data, int $userId): WastageEntry
     {
+        LegacyStockMutationGuard::reject();
+    }
+
+    public function recordReceivingDiscrepancy(WastageEntryData $data, int $userId): WastageEntry
+    {
         return DB::transaction(function () use ($data, $userId) {
             $batch = StockBatch::query()->where('product_id', $data->productId)
                 ->whereKey($data->batchId)->lockForUpdate()->first();
+
+            if ($batch === null || $batch->goods_received_id === null || $batch->warehouse_receive_pending) {
+                LegacyStockMutationGuard::reject();
+            }
 
             /** @var WastageEntry $wastage */
             $wastage = $this->repository->create(array_merge(

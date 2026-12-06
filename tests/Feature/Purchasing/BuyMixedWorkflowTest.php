@@ -245,9 +245,12 @@ class BuyMixedWorkflowTest extends TestCase
         $this->assertEquals(200.0, (float) $batch->total_kg);
         $this->assertEquals(15.0, (float) $batch->cost_per_kg);
 
-        // At this stage, NO sellable stock movements exist yet!
+        // Receipt evidence exists before sorting; it remains in the Mixed source grade.
         $initialMovements = StockMovement::query()->where('batch_id', $batch->id)->get();
-        $this->assertCount(0, $initialMovements);
+        $this->assertCount(1, $initialMovements);
+        $this->assertSame(StockMovementType::In, $initialMovements->first()->type);
+        $this->assertSame(ProductGrade::Unsorted, $initialMovements->first()->grade);
+        $this->assertEquals(200.0, (float) $initialMovements->first()->quantity);
         $this->assertTrue($batch->canBeSorted());
 
         // 7. Warehouse staff sorts batch:
@@ -271,7 +274,7 @@ class BuyMixedWorkflowTest extends TestCase
 
         // 8. Assert inventory stock movements:
         $movements = StockMovement::query()->where('batch_id', $batch->id)->get();
-        $this->assertCount(3, $movements);
+        $this->assertCount(5, $movements);
 
         $movA = $movements->firstWhere('grade', ProductGrade::GradeA);
         $this->assertNotNull($movA);
@@ -292,7 +295,7 @@ class BuyMixedWorkflowTest extends TestCase
         $this->assertEquals(StockMovementType::In, $movC->type);
 
         // Cost verification: 110 * 15 + 55 * 15 + 35 * 15 = 1650 + 825 + 525 = ₹3,000
-        $totalStockValue = $movements->sum(fn ($m) => (float) $m->quantity * (float) $m->cost_per_unit);
+        $totalStockValue = $movements->sum(fn ($m) => ($m->type === StockMovementType::Out ? -1 : 1) * (float) $m->quantity * (float) $m->cost_per_unit);
         $this->assertEquals(3000.0, round($totalStockValue, 2));
 
         // 9. Loadout approved requirements:
@@ -387,8 +390,8 @@ class BuyMixedWorkflowTest extends TestCase
         $this->assertEquals(ProductGrade::Damage, $wastage->grade);
 
         $movements = StockMovement::query()->where('batch_id', $batch->id)->get();
-        $this->assertCount(3, $movements);
-        $this->assertEquals(180.0, (float) $movements->sum('quantity'));
+        $this->assertCount(5, $movements);
+        $this->assertEquals(180.0, $movements->sum(fn ($m) => ($m->type === StockMovementType::Out ? -1 : 1) * (float) $m->quantity));
     }
 
     /**

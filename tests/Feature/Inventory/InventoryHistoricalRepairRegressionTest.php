@@ -18,6 +18,7 @@ use App\Models\User;
 use App\Models\Warehouse;
 use App\Models\WastageEntry;
 use App\Repositories\Inventory\StockMovementRepository;
+use App\Services\Inventory\StockAdjustmentService;
 use App\Services\Inventory\StockLedgerService;
 use App\Services\Pricing\PriceBoardService;
 use DateTimeImmutable;
@@ -27,6 +28,7 @@ use Tests\TestCase;
 
 class InventoryHistoricalRepairRegressionTest extends TestCase
 {
+    use AssertsRetiredStockWrites;
     use RefreshDatabase;
 
     private Product $product;
@@ -71,13 +73,10 @@ class InventoryHistoricalRepairRegressionTest extends TestCase
 
     private function backfill(): void
     {
-        $before = StockMovement::count();
+        $before = $this->stockWriteEvidence();
         $this->artisan('inventory:backfill-historical-ledger --dry-run')->assertSuccessful();
-        $this->assertSame($before, StockMovement::count());
-        $this->artisan('inventory:backfill-historical-ledger')->assertSuccessful();
-        $after = StockMovement::count();
-        $this->artisan('inventory:backfill-historical-ledger')->assertSuccessful();
-        $this->assertSame($after, StockMovement::count());
+        $this->assertEquals($before, $this->stockWriteEvidence());
+        $this->assertRetiredStockCommand('inventory:backfill-historical-ledger');
     }
 
     public function test_backfill_does_not_double_subtract_new_sorting(): void
@@ -88,8 +87,10 @@ class InventoryHistoricalRepairRegressionTest extends TestCase
         app(ProcessBatchSortingAction::class)->execute($batch, new SortingData($batch->id,
             [['grade' => ProductGrade::GradeA, 'quantity' => 100.0]], null), $this->user->id);
         $this->assertEquals(100, $this->stock('2026-12-04'));
+        $beforeReports = [$this->stock('2026-12-03'), $this->stock('2026-12-04'), $this->stock('2026-12-05')];
         $this->backfill();
-        $this->assertEquals(100, $this->stock('2026-12-04'));
+        $this->assertSame($beforeReports, [$this->stock('2026-12-03'), $this->stock('2026-12-04'), $this->stock('2026-12-05')]);
+
     }
 
     public function test_backfill_repairs_legacy_graded_to_mixed_transfer(): void
@@ -99,8 +100,10 @@ class InventoryHistoricalRepairRegressionTest extends TestCase
         $this->travelTo(new DateTimeImmutable('2026-12-04 10:00:00'));
         $this->movement($parent, 'out', 'A', 30);
         $this->batch(['parent_batch_id' => $parent->id, 'total_kg' => 30]);
+        $beforeReports = [$this->stock('2026-12-03'), $this->stock('2026-12-04'), $this->stock('2026-12-05')];
         $this->backfill();
-        $this->assertEquals(100, $this->stock('2026-12-03'));
+        $this->assertSame($beforeReports, [$this->stock('2026-12-03'), $this->stock('2026-12-04'), $this->stock('2026-12-05')]);
+
     }
 
     public function test_backfill_excludes_post_sort_sale_from_original_receipt(): void
@@ -111,9 +114,10 @@ class InventoryHistoricalRepairRegressionTest extends TestCase
         $this->movement($batch, 'in', 'A', 100);
         $this->travelTo(new DateTimeImmutable('2026-12-05 10:00:00'));
         $this->movement($batch, 'sale', 'A', 20);
+        $beforeReports = [$this->stock('2026-12-03'), $this->stock('2026-12-04'), $this->stock('2026-12-05')];
         $this->backfill();
-        $this->assertEquals(100, $this->stock('2026-12-03'));
-        $this->assertEquals(80, $this->stock('2026-12-05'));
+        $this->assertSame($beforeReports, [$this->stock('2026-12-03'), $this->stock('2026-12-04'), $this->stock('2026-12-05')]);
+
     }
 
     public function test_backfill_does_not_double_count_full_sort_damage(): void
@@ -128,8 +132,10 @@ class InventoryHistoricalRepairRegressionTest extends TestCase
             'quantity' => 5, 'cost_per_kg' => 10, 'reason' => WastageReason::SortingDamage,
             'wastage_date' => '2026-12-04', 'notes' => "Auto-recorded from sorting batch {$batch->reference}",
         ]);
+        $beforeReports = [$this->stock('2026-12-03'), $this->stock('2026-12-04'), $this->stock('2026-12-05')];
         $this->backfill();
-        $this->assertEquals(95, $this->stock('2026-12-04'));
+        $this->assertSame($beforeReports, [$this->stock('2026-12-03'), $this->stock('2026-12-04'), $this->stock('2026-12-05')]);
+
     }
 
     public function test_legacy_sorting_backfills_receipt_when_source_and_destination_grades_match(): void
@@ -138,9 +144,10 @@ class InventoryHistoricalRepairRegressionTest extends TestCase
         $this->travelTo(new DateTimeImmutable('2026-12-04 10:00:00'));
         $batch->update(['status' => BatchStatus::Sorted, 'sorted_at' => now()]);
         $this->movement($batch, 'in', 'A', 100);
+        $beforeReports = [$this->stock('2026-12-03'), $this->stock('2026-12-04'), $this->stock('2026-12-05')];
         $this->backfill();
-        $this->assertEquals(100, $this->stock('2026-12-03'));
-        $this->assertEquals(100, $this->stock('2026-12-04'));
+        $this->assertSame($beforeReports, [$this->stock('2026-12-03'), $this->stock('2026-12-04'), $this->stock('2026-12-05')]);
+
     }
 
     public function test_backfill_preserves_legacy_fully_segregated_parent_closed_at_child_creation(): void
@@ -153,9 +160,10 @@ class InventoryHistoricalRepairRegressionTest extends TestCase
         ]);
         $this->movement($child, 'in', 'A', 100);
         $parent->update(['status' => BatchStatus::Closed, 'sorted_at' => now()]);
+        $beforeReports = [$this->stock('2026-12-03'), $this->stock('2026-12-04'), $this->stock('2026-12-05')];
         $this->backfill();
-        $this->assertEquals(100, $this->stock('2026-12-03'));
-        $this->assertEquals(100, $this->stock('2026-12-04'));
+        $this->assertSame($beforeReports, [$this->stock('2026-12-03'), $this->stock('2026-12-04'), $this->stock('2026-12-05')]);
+
     }
 
     public function test_later_not_available_status_preserves_old_allocation(): void
@@ -237,11 +245,9 @@ class InventoryHistoricalRepairRegressionTest extends TestCase
         $this->batch();
         $this->assertEquals(100, $this->stock('2026-12-03'));
         $this->travelTo(new DateTimeImmutable('2026-12-04 10:00:00'));
-        $this->actingAs($this->user)->post(route('admin.inventory-empty.store'), [
-            'confirmation' => 'EMPTY WAREHOUSE',
-        ])->assertRedirect();
+        app(StockAdjustmentService::class)->emptyWarehouse($this->warehouse, today()->toDateString(), $this->user->id);
         $this->assertEquals(0, $this->stock('2026-12-04'));
-        $this->artisan('inventory:backfill-historical-ledger')->assertSuccessful();
+        $this->artisan('inventory:backfill-historical-ledger --dry-run')->assertSuccessful();
         $this->assertEquals(0, $this->stock('2026-12-04'));
         $this->assertEquals(100, $this->stock('2026-12-03'));
 
@@ -250,12 +256,12 @@ class InventoryHistoricalRepairRegressionTest extends TestCase
         app(StockLedgerService::class)->recordBatchReceiptIfMissing($newBatch, $this->user->id, now());
         $this->assertEquals(40, $this->stock('2026-12-05'));
         $this->travelTo(new DateTimeImmutable('2026-12-06 10:00:00'));
-        $this->post(route('admin.inventory-empty.store'), ['confirmation' => 'EMPTY WAREHOUSE'])->assertRedirect();
+        app(StockAdjustmentService::class)->emptyWarehouse($this->warehouse, today()->toDateString(), $this->user->id);
         $this->assertEquals(0, $this->stock('2026-12-06'));
-        $this->artisan('inventory:backfill-historical-ledger')->assertSuccessful();
+        $this->artisan('inventory:backfill-historical-ledger --dry-run')->assertSuccessful();
         $count = StockMovement::count();
         $this->artisan('inventory:backfill-historical-ledger --dry-run')->assertSuccessful();
-        $this->artisan('inventory:backfill-historical-ledger')->assertSuccessful();
+        $this->artisan('inventory:backfill-historical-ledger --dry-run')->assertSuccessful();
         $this->assertSame($count, StockMovement::count());
         $this->assertEquals(0, $this->stock('2026-12-06'));
         $this->assertEquals(40, $this->stock('2026-12-05'));

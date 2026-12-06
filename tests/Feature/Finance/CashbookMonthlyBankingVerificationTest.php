@@ -150,7 +150,7 @@ class CashbookMonthlyBankingVerificationTest extends TestCase
         $this->assertSame((int) $this->idfcBank->id, (int) $stmt->company_account_id);
     }
 
-    public function test_monthly_page_renders_banking_section_below_existing_table_and_filters_by_bank(): void
+    public function test_monthly_overview_preserves_daily_summary_and_filters_banking_records_by_account(): void
     {
         $month = '2026-08';
 
@@ -198,40 +198,53 @@ class CashbookMonthlyBankingVerificationTest extends TestCase
         $this->dailyLedgerService->approveEntry($txPaytm['transaction'], $this->admin->id);
 
         // Visit Monthly Page with IDFC Bank selected
-        $responseIdfc = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', [
+        $responseIdfc = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', [
             'shop' => $this->profile->slug,
             'month' => $month,
             'bank_account_id' => $this->idfcBank->id,
         ]));
 
         $responseIdfc->assertOk()
-            ->assertSee('Daily Settlement Summaries') // Existing monthly table preserved
-            ->assertSee('Banking &middot; Payment Verification', false) // New section below
+            ->assertSee('Shop Summary')
+            ->assertSee('Banking Verification')
             ->assertSee('IDFC BANK')
             ->assertSee('₹11,963.00')
             ->assertSee('₹5,400.00')
-            ->assertSee('Verify received');
+            ->assertSee('<span>Verify</span>', false);
+        $this->assertSame($this->idfcBank->id, $responseIdfc->viewData('selectedBankId'));
+        $this->assertSame([$txCard1['transaction']->id, $txCard2['transaction']->id], $responseIdfc->viewData('bankingPagination')->pluck('id')->all());
+        $this->assertSame(17363.0, $responseIdfc->viewData('bankingTotals')['pending_amount']);
+        $this->assertSame(37363.0, $responseIdfc->viewData('monthlyData')['summary']['total_collections']);
+        $this->assertSame(['2026-08-03', '2026-08-02', '2026-08-01'], array_column($responseIdfc->viewData('monthlyData')['days'], 'business_date'));
 
         // Visit Monthly Page with HDFC Bank selected
-        $responseHdfc = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', [
+        $responseHdfc = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', [
             'shop' => $this->profile->slug,
             'month' => $month,
             'bank_account_id' => $this->hdfcBank->id,
         ]));
 
         $responseHdfc->assertOk()
-            ->assertSee('Banking &middot; Payment Verification', false)
+            ->assertSee('Banking Verification')
             ->assertSee('HDFC BANK')
             ->assertSee('₹20,000.00');
+        $this->assertSame($this->hdfcBank->id, $responseHdfc->viewData('selectedBankId'));
+        $this->assertSame([$txPaytm['transaction']->id], $responseHdfc->viewData('bankingPagination')->pluck('id')->all());
+        $this->assertSame(20000.0, $responseHdfc->viewData('bankingTotals')['pending_amount']);
 
-        // Visit Single Day Page -> Banking Section must NOT be rendered
-        $dayResponse = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', [
+        // The day overview retains its operations card and selected-day totals.
+        $dayResponse = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', [
             'shop' => $this->profile->slug,
             'date' => '2026-08-01',
         ]));
 
         $dayResponse->assertOk()
-            ->assertDontSee('Banking &middot; Payment Verification', false);
+            ->assertSee('Banking Verification')
+            ->assertSee(route('admin.cashbook.shop.history.banking', $this->profile->slug));
+        $this->assertSame('day', $dayResponse->viewData('periodMode'));
+        $this->assertSame('2026-08-01', $dayResponse->viewData('businessDate'));
+        $this->assertNull($dayResponse->viewData('bankingPagination'));
+        $this->assertSame(11963.0, $dayResponse->viewData('dailySettlement')['gross_sales']);
     }
 
     public function test_row_verification_from_monthly_banking_section_verifies_payment_and_redirects_with_params(): void
@@ -558,7 +571,7 @@ class CashbookMonthlyBankingVerificationTest extends TestCase
         ]);
 
         // Check monthly view metrics
-        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', [
+        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', [
             'shop' => $this->profile->slug,
             'month' => $month,
             'bank_account_id' => $this->idfcBank->id,
@@ -613,7 +626,7 @@ class CashbookMonthlyBankingVerificationTest extends TestCase
         $this->assertSame('cancelled', $paymentRequest->reconciliation_status);
 
         // Check monthly view has 0 received payments
-        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', [
+        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', [
             'shop' => $this->profile->slug,
             'month' => $month,
             'bank_account_id' => $this->idfcBank->id,
@@ -658,7 +671,7 @@ class CashbookMonthlyBankingVerificationTest extends TestCase
         $this->assertSame('2026-08-31', $paymentRequest->payment_date?->format('Y-m-d'));
 
         // Check August view includes the payment in its payments list
-        $responseAug = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', [
+        $responseAug = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', [
             'shop' => $this->profile->slug,
             'month' => '2026-08',
             'bank_account_id' => $this->idfcBank->id,
@@ -667,7 +680,7 @@ class CashbookMonthlyBankingVerificationTest extends TestCase
         $responseAug->assertViewHas('allShopPayments', fn ($payments) => $payments->total() === 1 && $payments->first()->id === $paymentRequest->id);
 
         // Check September view does NOT include August payment in September payments list
-        $responseSep = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', [
+        $responseSep = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', [
             'shop' => $this->profile->slug,
             'month' => '2026-09',
             'bank_account_id' => $this->idfcBank->id,

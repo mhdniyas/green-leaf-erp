@@ -208,7 +208,7 @@ class CashbookSettlementSettingsTest extends TestCase
         $this->assertEqualsWithDelta(125.05, $summary[0]['netSettlement'], 0.001);
         $this->assertEqualsWithDelta(-25.05, $summary[1]['netSettlement'], 0.001);
         $this->assertSame($count, ShopLedgerTransaction::count());
-        $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', [$this->profile->slug, 'month' => '2026-09']))->assertOk()->assertViewHas('configuredSettlements', fn ($rows): bool => count($rows) === 2)->assertSee('Computed Output');
+        $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', [$this->profile->slug, 'month' => '2026-09']))->assertOk()->assertViewHas('configuredSettlements', fn ($rows): bool => count($rows) === 2 && $rows[0]['name'] === 'Computed Output')->assertSeeText('Current Position');
         $this->get(route('admin.cashbook.settings.shop.demo', $this->profile->slug))->assertOk()->assertSee('CashbookSettlementSummary.calculate', false)->assertSee('Net Balance')->assertDontSee('Dynamic Header-based summary');
         $formula->update(['enabled' => false]);
         $this->assertCount(1, $service->summary($this->shop->id, '2026-09-01', '2026-09-02'));
@@ -346,10 +346,10 @@ class CashbookSettlementSettingsTest extends TestCase
         $this->assertSame($otherExpense?->id, $configuration['default_category_id']);
 
         $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.settings.shop.payments.index', $this->profile->slug))
+            ->get(route('admin.cashbook.settings.shop.payments.index', [$this->profile->slug, 'tab' => 'allocation']))
             ->assertOk()
-            ->assertSee('EXPENSE ALLOCATION')
-            ->assertSee('Default uncategorized expense');
+            ->assertSeeText('PAYMENT ALLOCATION SETTINGS')
+            ->assertSee('data-payment-modal-open="allocation"', false);
     }
 
     public function test_admin_can_save_shop_scoped_expense_allocation_configuration(): void

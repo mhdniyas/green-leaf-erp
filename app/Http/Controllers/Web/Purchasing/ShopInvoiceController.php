@@ -185,29 +185,31 @@ class ShopInvoiceController extends Controller
         $reviewNote = $validated['review_note'] ?? null;
 
         try {
-            if ($order->delivery_status === 'in_transit' && in_array($order->delivery_review_status, ['not_started', 'correction_requested'], true)) {
-                $this->prepareUnitCosts($order);
+            $order = DB::transaction(function () use ($order, $approvedDeliveredQuantities, $request, $reviewNote, $validated): ShopOrder {
+                if ($order->delivery_status === 'in_transit' && in_array($order->delivery_review_status, ['not_started', 'correction_requested'], true)) {
+                    $this->prepareUnitCosts($order);
 
-                $this->resolveDeliveryReviewAction->submit(
+                    $this->resolveDeliveryReviewAction->submit(
+                        $order,
+                        $this->reportedQuantitiesForAdminOverride($order, $approvedDeliveredQuantities),
+                        (int) $request->user()->id,
+                        $reviewNote,
+                    );
+
+                    $order = $order->fresh(['items.product', 'invoice.items']);
+                }
+
+                return $this->resolveDeliveryReviewAction->approve(
                     $order,
-                    $this->reportedQuantitiesForAdminOverride($order, $approvedDeliveredQuantities),
+                    $approvedDeliveredQuantities,
+                    $validated['item_review_notes'] ?? [],
+                    $validated['item_inventory_actions'] ?? [],
+                    $validated['delivery_discrepancy_types'] ?? [],
+                    $validated['delivery_discrepancy_notes'] ?? [],
                     (int) $request->user()->id,
                     $reviewNote,
                 );
-
-                $order = $order->fresh(['items.product', 'invoice.items']);
-            }
-
-            $order = $this->resolveDeliveryReviewAction->approve(
-                $order,
-                $approvedDeliveredQuantities,
-                $validated['item_review_notes'] ?? [],
-                $validated['item_inventory_actions'] ?? [],
-                $validated['delivery_discrepancy_types'] ?? [],
-                $validated['delivery_discrepancy_notes'] ?? [],
-                (int) $request->user()->id,
-                $reviewNote,
-            );
+            });
         } catch (ValidationException $exception) {
             return back()->withErrors($exception->errors())->withInput();
         }

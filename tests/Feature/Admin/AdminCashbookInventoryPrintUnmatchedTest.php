@@ -12,7 +12,9 @@ use App\Models\Product;
 use App\Models\User;
 use App\Models\Warehouse;
 use Database\Seeders\RolePermissionSeeder;
+use Dom\HTMLDocument;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Symfony\Component\Process\Process;
 use Tests\TestCase;
 
 class AdminCashbookInventoryPrintUnmatchedTest extends TestCase
@@ -273,12 +275,18 @@ class AdminCashbookInventoryPrintUnmatchedTest extends TestCase
             ]));
 
         $response->assertOk();
-        $response->assertSee(route('admin.cashbook.inventory.print-unmatched', [
-            'date' => $date,
-            'warehouse_id' => $this->warehouse1->id,
-        ]));
+        $document = HTMLDocument::createFromString($response->getContent(), LIBXML_NOERROR);
+        $state = $document->querySelector('[x-data*="matchingAll"]')->getAttribute('x-data');
+        $process = new Process(['node', '-e',
+            'const s = eval("(" + process.argv[1] + ")"); console.log(s.printUrl);', $state]);
+        $process->mustRun();
+        $url = trim($process->getOutput());
+        parse_str(parse_url($url, PHP_URL_QUERY), $query);
+        $this->assertSame($date, $query['date']);
+        $this->assertSame((string) $this->warehouse1->id, $query['warehouse_id']);
+        $this->assertSame(parse_url(route('admin.cashbook.inventory.print-unmatched'), PHP_URL_PATH), parse_url($url, PHP_URL_PATH));
         $response->assertSee(':href="printUrl"', false);
-        $response->assertSee('Print (< 100% Match)', false);
+        $response->assertSeeText('Print Discrepancies');
     }
 
     public function test_print_unmatched_follows_sort_order(): void

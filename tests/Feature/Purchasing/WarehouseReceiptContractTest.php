@@ -193,7 +193,8 @@ class WarehouseReceiptContractTest extends TestCase
         $this->post(route('warehouse.receiver.process-receive-grns.all'), ['date' => now()->toDateString()])->assertRedirect();
         $this->assertSame('received', app(WarehouseReceiptStateResolver::class)->forReceipt($second->fresh())['receipt_status']);
         $this->assertSame(2, StockBatch::count());
-        $this->assertSame(1, StockMovement::where('type', 'in')->count());
+        $this->assertSame(2, StockMovement::where('type', 'in')->count());
+        $this->assertEquals(20.0, (float) StockMovement::where('type', 'in')->sum('quantity'));
         $before = $this->counts();
         $this->post(route('warehouse.receiver.process-receive-grns.all'), ['date' => now()->toDateString()])->assertRedirect();
         $this->getJson('/api/v1/purchasing/grns?receipt_status=received')->assertOk()->assertJsonCount(2, 'data');

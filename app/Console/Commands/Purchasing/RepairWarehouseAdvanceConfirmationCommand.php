@@ -6,6 +6,7 @@ namespace App\Console\Commands\Purchasing;
 
 use App\Models\GoodsReceived;
 use App\Models\StockBatch;
+use App\Services\Inventory\LegacyStockMutationGuard;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\DB;
 
@@ -33,6 +34,12 @@ class RepairWarehouseAdvanceConfirmationCommand extends Command
      */
     public function handle(): int
     {
+        if ((bool) $this->option('execute')) {
+            $this->error(LegacyStockMutationGuard::MESSAGE);
+
+            return self::FAILURE;
+        }
+
         $warehouseOption = $this->option('warehouse');
         if ($warehouseOption === null || ! is_numeric($warehouseOption) || (int) $warehouseOption <= 0) {
             $this->error('The --warehouse=<id> option is required and must be a positive integer.');

@@ -139,7 +139,7 @@ class ManagerPaymentEngineTest extends TestCase
         $payment = ShopStaffPayment::find($advance->shop_staff_payment_id);
         $this->assertNotNull($payment);
         $this->assertSame('advance', $payment->payment_type);
-        $this->assertSame('petty_cash', $payment->fund_source);
+        $this->assertSame('petty', $payment->fund_source);
         $this->assertEquals(2000.0, (float) $payment->amount);
 
         // Verify Cashbook line mapping

@@ -301,8 +301,8 @@ class GreenLeafMonthlyReportOverviewTest extends TestCase
 
         // Query the overview
         $response = $this->actingAs($this->admin)->get(route('admin.cashbook.monthly-report.overview', [
-            'start_date' => '2026-09-01',
-            'end_date' => '2026-09-01',
+            'period_mode' => 'day',
+            'date' => '2026-09-01',
         ]));
 
         $response->assertOk();
@@ -345,8 +345,8 @@ class GreenLeafMonthlyReportOverviewTest extends TestCase
         ]);
 
         $response = $this->actingAs($this->admin)->get(route('admin.cashbook.monthly-report.overview', [
-            'start_date' => '2026-09-02',
-            'end_date' => '2026-09-02',
+            'period_mode' => 'day',
+            'date' => '2026-09-02',
         ]));
 
         $response->assertOk();
@@ -455,8 +455,8 @@ class GreenLeafMonthlyReportOverviewTest extends TestCase
         ]);
 
         $response = $this->actingAs($this->admin)->get(route('admin.cashbook.monthly-report.overview', [
-            'start_date' => '2026-09-10',
-            'end_date' => '2026-09-10',
+            'period_mode' => 'day',
+            'date' => '2026-09-10',
         ]));
 
         $response->assertOk();

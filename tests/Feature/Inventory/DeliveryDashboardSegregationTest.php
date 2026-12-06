@@ -445,17 +445,14 @@ class DeliveryDashboardSegregationTest extends TestCase
         // Mixed stock should have 60 kg remaining (100 - 30 Grade A - 10 fallback)
         $this->assertEquals(60.0, $stockLedgerService->availableStockForProduct($this->product->id, $this->warehouse->id, ProductGrade::Unsorted));
 
-        // Total OUT movements on shop_order_item should be 30 Grade A and 10 Mixed
+        // Mixed fallback is classified into the requested grade before dispatch.
         $outMovements = StockMovement::where('shop_order_item_id', $item->id)->get();
         $this->assertCount(2, $outMovements);
+        $this->assertSame([10.0, 30.0], $outMovements->pluck('quantity')->map(fn ($q): float => (float) $q)->sort()->values()->all());
+        $this->assertEquals(40.0, (float) $outMovements->where('grade', 'A')->sum('quantity'));
+        $this->assertEquals(0.0, (float) $outMovements->where('grade', 'U')->sum('quantity'));
+        $this->assertEquals(10.0, (float) StockBatch::where('parent_batch_id', $batch->id)->where('notes', 'like', '%Auto-segregated%')->sum('total_kg'));
 
-        $gradeAMovement = $outMovements->firstWhere('grade', 'A');
-        $this->assertNotNull($gradeAMovement);
-        $this->assertEquals(30.0, (float) $gradeAMovement->quantity);
-
-        $mixedMovement = $outMovements->firstWhere('grade', 'U');
-        $this->assertNotNull($mixedMovement);
-        $this->assertEquals(10.0, (float) $mixedMovement->quantity);
     }
 
     public function test_target_grade_must_be_commercial_a_b_c_only(): void
@@ -611,15 +608,12 @@ class DeliveryDashboardSegregationTest extends TestCase
             ->where('type', StockMovementType::Out->value)
             ->get();
 
-        // Must have:
-        // L1 Priority: 30 kg Grade A
-        // L2 Priority: 20 kg Mixed (Grade U)
-        // L3 Priority: 10 kg Shortfall / Negative stock under Grade A
-        $gradeAMovements = $outMovements->where('grade', 'A');
-        $mixedMovements = $outMovements->where('grade', 'U');
+        // Dispatch records the requested grade after classifying Mixed stock.
+        $this->assertEquals(60.0, (float) $outMovements->where('grade', 'A')->sum('quantity'));
+        $this->assertEquals(0.0, (float) $outMovements->where('grade', 'U')->sum('quantity'));
+        $this->assertSame([10.0, 20.0, 30.0], $outMovements->pluck('quantity')->map(fn ($q): float => (float) $q)->sort()->values()->all());
+        $this->assertEquals(0.0, (float) $mixedBatch->fresh()->total_kg);
+        $this->assertEquals(0.0, $stockLedgerService->availableStockForProduct($this->product->id, $this->warehouse->id));
 
-        $this->assertEquals(40.0, (float) $gradeAMovements->sum('quantity')); // 30kg segregated + 10kg shortfall
-        $this->assertEquals(20.0, (float) $mixedMovements->sum('quantity')); // 20kg mixed pool
-        $this->assertEquals(60.0, (float) $outMovements->sum('quantity'));
     }
 }

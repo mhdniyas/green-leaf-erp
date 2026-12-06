@@ -446,7 +446,8 @@ class ExplicitGradeAReceivingCompatibilityTest extends TestCase
 
         $batch->refresh();
         $this->assertSame(BatchStatus::Pending, $batch->status);
-        $this->assertEquals(0.0, $this->stockRepo->stockForProductAndGrade($this->tomato->id, ProductGrade::GradeA, $this->warehouse->id));
+        $this->assertEquals(100.0, $this->stockRepo->stockForProductAndGrade($this->tomato->id, ProductGrade::GradeA, $this->warehouse->id));
+        $this->assertSame(1, StockMovement::where('batch_id', $batch->id)->where('type', 'in')->count());
     }
 
     /** 8. Existing Grade B/C with NULL grading mode keeps old behavior */

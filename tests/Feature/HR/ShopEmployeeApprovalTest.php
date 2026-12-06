@@ -298,7 +298,7 @@ class ShopEmployeeApprovalTest extends TestCase
 
         $this->actingAs($this->admin)
             ->delete(route('admin.staff.duplicate.destroy', $approvedEmployee))
-            ->assertForbidden();
+            ->assertNotFound();
 
         $this->assertModelExists($approvedEmployee);
     }

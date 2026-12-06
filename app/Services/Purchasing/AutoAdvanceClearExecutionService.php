@@ -14,6 +14,7 @@ use App\Models\ProductUnit;
 use App\Models\PurchaseOrder;
 use App\Models\PurchaseOrderItem;
 use App\Models\User;
+use App\Services\Inventory\LegacyStockMutationGuard;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
@@ -321,6 +322,12 @@ class AutoAdvanceClearExecutionService
 
             return;
         }
+        if (LegacyStockMutationGuard::hasConfirmedReceipt($grn)) {
+            $item->update(['status' => 'skipped', 'reason_code' => 'confirmed_stock_requires_inventory_workflow']);
+
+            return;
+        }
+
         if ($po) {
             PurchaseOrderItem::query()->where('purchase_order_id', $po->id)->orderBy('id')->lockForUpdate()->get();
         }

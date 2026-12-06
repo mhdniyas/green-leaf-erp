@@ -181,6 +181,90 @@ class WarehouseCreditNoteUITest extends TestCase
             ->assertForbidden();
     }
 
+    public function test_stock_lookups_show_warehouse_total_and_grades_without_changing_exact_grade_availability(): void
+    {
+        $this->seedSortedBatch($this->warehouseA->id, ProductGrade::Unsorted, 825, 20, '2026-12-04');
+        foreach ([$this->warehouseA->id => 825, $this->warehouseB->id => 0] as $warehouseId => $total) {
+            $query = ['warehouse_id' => $warehouseId, 'product_id' => $this->product->id, 'grade' => 'A'];
+            $this->actingAs($this->admin)
+                ->getJson(route('admin.cashbook.warehouse-credit-notes.stock-availability', $query))
+                ->assertOk()
+                ->assertJsonPath('available_qty', 0)
+                ->assertJsonPath('estimated_fifo_rate', 0)
+                ->assertJsonPath('warehouse_stock_total', $total)
+                ->assertJsonPath('grade_stock', ['A' => 0, 'B' => 0, 'C' => 0, 'U' => $total]);
+
+            $key = $this->product->id.':A';
+            $this->actingAs($this->admin)
+                ->postJson(route('admin.cashbook.warehouse-credit-notes.stock-availability.bulk'), [
+                    'warehouse_id' => $warehouseId,
+                    'items' => [['product_id' => $this->product->id, 'grade' => 'A']],
+                ])
+                ->assertOk()
+                ->assertJsonPath('items.'.$key.'.available_qty', 0)
+                ->assertJsonPath('items.'.$key.'.estimated_fifo_rate', 0)
+                ->assertJsonPath('items.'.$key.'.warehouse_stock_total', $total)
+                ->assertJsonPath('items.'.$key.'.grade_stock', ['A' => 0, 'B' => 0, 'C' => 0, 'U' => $total]);
+        }
+    }
+
+    public function test_stock_total_includes_sorted_grades_and_mixed_once_in_the_selected_warehouse(): void
+    {
+        $this->seedSortedBatch($this->warehouseA->id, ProductGrade::GradeA, 400, 20, '2026-12-04');
+        $this->seedSortedBatch($this->warehouseA->id, ProductGrade::GradeB, 200, 20, '2026-12-04');
+        $this->seedSortedBatch($this->warehouseA->id, ProductGrade::Unsorted, 225, 20, '2026-12-04');
+        $this->seedSortedBatch($this->warehouseB->id, ProductGrade::GradeA, 55, 20, '2026-12-04');
+
+        $query = ['warehouse_id' => $this->warehouseA->id, 'product_id' => $this->product->id, 'grade' => 'C'];
+        $grades = ['A' => 400, 'B' => 200, 'C' => 0, 'U' => 225];
+        $this->actingAs($this->admin)
+            ->getJson(route('admin.cashbook.warehouse-credit-notes.stock-availability', $query))
+            ->assertOk()
+            ->assertJsonPath('available_qty', 0)
+            ->assertJsonPath('warehouse_stock_total', 825)
+            ->assertJsonPath('grade_stock', $grades);
+
+        $key = $this->product->id.':C';
+        $this->postJson(route('admin.cashbook.warehouse-credit-notes.stock-availability.bulk'), [
+            'warehouse_id' => $this->warehouseA->id,
+            'items' => [['product_id' => $this->product->id, 'grade' => 'C']],
+        ])->assertOk()
+            ->assertJsonPath('items.'.$key.'.available_qty', 0)
+            ->assertJsonPath('items.'.$key.'.warehouse_stock_total', 825)
+            ->assertJsonPath('items.'.$key.'.grade_stock', $grades);
+    }
+
+    public function test_all_stock_remains_visible_for_invalid_grades_while_grade_availability_and_warehouse_scope_stay_restricted(): void
+    {
+        $this->seedSortedBatch($this->warehouseA->id, ProductGrade::Unsorted, 825, 20, '2026-12-04');
+        foreach (['invalid', 'DMG'] as $grade) {
+            $this->actingAs($this->accountsUser)
+                ->getJson(route('admin.cashbook.warehouse-credit-notes.stock-availability', [
+                    'warehouse_id' => $this->warehouseA->id, 'product_id' => $this->product->id, 'grade' => $grade,
+                ]))
+                ->assertOk()
+                ->assertJsonPath('available_qty', 0)
+                ->assertJsonPath('warehouse_stock_total', 825)
+                ->assertJsonPath('grade_stock', ['A' => 0, 'B' => 0, 'C' => 0, 'U' => 825]);
+            $key = $this->product->id.':'.strtoupper($grade);
+            $this->actingAs($this->accountsUser)
+                ->postJson(route('admin.cashbook.warehouse-credit-notes.stock-availability.bulk'), [
+                    'warehouse_id' => $this->warehouseA->id,
+                    'items' => [['product_id' => $this->product->id, 'grade' => $grade]],
+                ])
+                ->assertOk()
+                ->assertJsonPath('items.'.$key.'.available_qty', 0)
+                ->assertJsonPath('items.'.$key.'.warehouse_stock_total', 825)
+                ->assertJsonPath('items.'.$key.'.grade_stock', ['A' => 0, 'B' => 0, 'C' => 0, 'U' => 825]);
+        }
+        $this->actingAs($this->accountsUser)
+            ->postJson(route('admin.cashbook.warehouse-credit-notes.stock-availability.bulk'), [
+                'warehouse_id' => $this->warehouseB->id,
+                'items' => [['product_id' => $this->product->id, 'grade' => 'A']],
+            ])
+            ->assertForbidden();
+    }
+
     public function test_draft_create_edit_delete_and_save_and_finalize_with_server_side_valuation(): void
     {
         $this->seedSortedBatch($this->warehouseA->id, ProductGrade::GradeA, 10.0, 50.0, '2026-11-21');

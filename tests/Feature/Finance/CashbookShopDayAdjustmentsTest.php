@@ -552,7 +552,7 @@ class CashbookShopDayAdjustmentsTest extends TestCase
             ->assertDontSee('action="{{ route(\'admin.cashbook.transaction.approve\'', false);
     }
 
-    public function test_adjustments_popup_shows_revert_next_to_reverse_for_approved_adjustment(): void
+    public function test_overview_exposes_adjustment_reversal_and_detail_exposes_revert_approval(): void
     {
         $date = '2026-08-25';
 
@@ -570,15 +570,28 @@ class CashbookShopDayAdjustmentsTest extends TestCase
         /** @var ShopLedgerTransaction $tx */
         $tx = $record['transaction'];
         $this->dailyLedgerService->approveEntry($tx, $this->admin->id);
+        $original = $tx->fresh()->getAttributes();
 
-        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', [
+        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', [
             'shop' => $this->sanaProfile->slug,
             'date' => $date,
         ]));
 
         $response->assertOk()
-            ->assertSee(route('admin.cashbook.transaction.revert-approval', $tx->id), false)
-            ->assertSee('Revert')
-            ->assertSee('Reverse');
+            ->assertSee('Adjustments')
+            ->assertSee('Reverse')
+            ->assertSee('₹1,900.00')
+            ->assertSee('openReverse('.$tx->id.',', false)
+            ->assertSee('action="'.route('admin.cashbook.shop.day.adjustments.reverse', $this->sanaProfile->slug).'"', false);
+        $adjustment = $response->viewData('recentAdjustments')->sole();
+        $this->assertSame($tx->id, $adjustment->id);
+        $this->assertSame(-1900.0, (float) $adjustment->settlement_delta);
+        $this->assertSame($original, $tx->fresh()->getAttributes());
+
+        $this->actingAs($this->admin)->get(route('admin.cashbook.transaction.show', $tx))
+            ->assertOk()
+            ->assertSee('action="'.route('admin.cashbook.transaction.revert-approval', $tx).'"', false)
+            ->assertSee('₹1,900.00');
+        $this->assertSame($original, $tx->fresh()->getAttributes());
     }
 }

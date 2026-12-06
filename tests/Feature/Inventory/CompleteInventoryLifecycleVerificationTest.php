@@ -35,6 +35,7 @@ use Tests\TestCase;
 
 class CompleteInventoryLifecycleVerificationTest extends TestCase
 {
+    use AssertsRetiredStockWrites;
     use RefreshDatabase;
 
     private User $admin;
@@ -520,27 +521,13 @@ class CompleteInventoryLifecycleVerificationTest extends TestCase
         ]);
 
         // Dispose 10 kg from DMG
-        $this->post(route('inventory.daily-close.store'), [
+        $this->assertRetiredStockRequest(fn () => $this->post(route('inventory.daily-close.store'), [
             'date' => $date,
             'lines' => [
                 ['product_id' => $this->tomato->id, 'warehouse_id' => $this->warehouseVeg->id, 'grade' => 'DMG', 'closing_qty' => 25.0, 'wastage_qty' => 10.0, 'carryover_qty' => 15.0, 'carryover_enabled' => 1],
             ],
-        ])->assertRedirect();
+        ]));
 
-        $this->assertEquals(15.0, $this->stockRepo->stockForProductAndGrade($this->tomato->id, ProductGrade::Damage, $this->warehouseVeg->id, $date));
-        $this->assertEquals(15.0, $this->stockRepo->currentStockForProduct($this->tomato->id, $this->warehouseVeg->id, $date));
-
-        // Resubmit identical values (idempotency)
-        $movementsCount = StockMovement::count();
-        $this->post(route('inventory.daily-close.store'), [
-            'date' => $date,
-            'lines' => [
-                ['product_id' => $this->tomato->id, 'warehouse_id' => $this->warehouseVeg->id, 'grade' => 'DMG', 'closing_qty' => 25.0, 'wastage_qty' => 10.0, 'carryover_qty' => 15.0, 'carryover_enabled' => 1],
-            ],
-        ])->assertRedirect();
-
-        $this->assertEquals(15.0, $this->stockRepo->currentStockForProduct($this->tomato->id, $this->warehouseVeg->id, $date));
-        $this->assertSame($movementsCount, StockMovement::count());
     }
 
     /**
@@ -874,44 +861,12 @@ class CompleteInventoryLifecycleVerificationTest extends TestCase
 
         // Step 9: Dispose damaged stock
         Carbon::setTestNow($day1.' 17:00:00');
-        $this->post(route('inventory.daily-close.store'), [
+        $this->assertRetiredStockRequest(fn () => $this->post(route('inventory.daily-close.store'), [
             'date' => $day1,
             'lines' => [
                 ['product_id' => $this->tomato->id, 'warehouse_id' => $this->warehouseVeg->id, 'grade' => 'DMG', 'closing_qty' => 15.0, 'wastage_qty' => 5.0, 'carryover_qty' => 10.0, 'carryover_enabled' => 1],
             ],
-        ])->assertRedirect();
-        $this->assertEquals(10.0, $this->stockRepo->stockForProductAndGrade($this->tomato->id, ProductGrade::Damage, $this->warehouseVeg->id, $day1));
-        $this->assertEquals(185.0, $this->stockRepo->currentStockForProduct($this->tomato->id, $this->warehouseVeg->id, $day1));
+        ]));
 
-        // Step 10: Daily inventory checking and authorized stock adjustments
-        Carbon::setTestNow($day1.' 18:00:00');
-        $this->stockAdjustmentService->reconcile(
-            product: $this->tomato,
-            submittedSystemQty: 155.0,
-            countedQty: 150.0,
-            businessDate: $day1,
-            notes: 'Physical count adjustment: -5 kg',
-            userId: (int) $this->admin->id,
-            warehouseId: $this->warehouseVeg->id,
-            grade: 'A'
-        );
-        $this->assertEquals(150.0, $this->stockRepo->stockForProductAndGrade($this->tomato->id, ProductGrade::GradeA, $this->warehouseVeg->id, $day1));
-        $this->assertEquals(180.0, $this->stockRepo->currentStockForProduct($this->tomato->id, $this->warehouseVeg->id, $day1));
-
-        // Step 11: Correct stock carryover to next day
-        Carbon::setTestNow($day2.' 08:00:00');
-        $this->assertEquals(150.0, $this->stockRepo->stockForProductAndGrade($this->tomato->id, ProductGrade::GradeA, $this->warehouseVeg->id, $day2));
-        $this->assertEquals(12.0, $this->stockRepo->stockForProductAndGrade($this->tomato->id, ProductGrade::GradeB, $this->warehouseVeg->id, $day2));
-        $this->assertEquals(8.0, $this->stockRepo->stockForProductAndGrade($this->tomato->id, ProductGrade::GradeC, $this->warehouseVeg->id, $day2));
-        $this->assertEquals(10.0, $this->stockRepo->stockForProductAndGrade($this->tomato->id, ProductGrade::Damage, $this->warehouseVeg->id, $day2));
-        $this->assertEquals(180.0, $this->stockRepo->currentStockForProduct($this->tomato->id, $this->warehouseVeg->id, $day2));
-
-        // Apple in W2 remained untouched across all vegetable operations and carries over
-        $this->assertEquals(80.0, $this->stockRepo->stockForProductAndGrade($this->apple->id, ProductGrade::GradeB, $this->warehouseFruit->id, $day2));
-        $this->assertEquals(80.0, $this->stockRepo->currentStockForProduct($this->apple->id, $this->warehouseFruit->id, $day2));
-        $this->assertEquals(0.0, $this->stockRepo->currentStockForProduct($this->apple->id, $this->warehouseVeg->id, $day2));
-        $this->assertEquals(0.0, $this->stockRepo->currentStockForProduct($this->tomato->id, $this->warehouseFruit->id, $day2));
-
-        Carbon::setTestNow();
     }
 }

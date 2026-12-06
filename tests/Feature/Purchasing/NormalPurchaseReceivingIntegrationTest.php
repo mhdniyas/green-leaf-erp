@@ -33,10 +33,12 @@ use Database\Seeders\RolePermissionSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
+use Tests\Feature\Inventory\AssertsRetiredStockWrites;
 use Tests\TestCase;
 
 class NormalPurchaseReceivingIntegrationTest extends TestCase
 {
+    use AssertsRetiredStockWrites;
     use RefreshDatabase;
 
     private User $admin;
@@ -421,7 +423,7 @@ class NormalPurchaseReceivingIntegrationTest extends TestCase
         $this->assertEquals(120.0, (float) $inMovement->quantity);
 
         // 3. Bill quantity editing on unconsumed batch (120 kg -> 110 kg)
-        app(PurchaserBusinessDayService::class)->updateBusinessDayBill($grn1, [
+        $this->assertRetiredStockAction(fn () => app(PurchaserBusinessDayService::class)->updateBusinessDayBill($grn1, [
             'bill_number' => 'BILL-PARTIAL-001-REV',
             'items' => [
                 [
@@ -433,96 +435,8 @@ class NormalPurchaseReceivingIntegrationTest extends TestCase
                     'unit_price' => 25.0,
                 ],
             ],
-        ], $this->admin->id);
+        ], $this->admin->id));
 
-        $batch1->refresh();
-        $inMovement->refresh();
-        $this->assertEquals(110.0, (float) $batch1->total_kg);
-        $this->assertEquals(110.0, (float) $inMovement->quantity); // Kept in sync!
-
-        // 4. Downstream consumption: consume 40 kg from this batch
-        StockMovement::create([
-            'batch_id' => $batch1->id,
-            'product_id' => $this->tomato->id,
-            'warehouse_id' => $this->warehouse->id,
-            'type' => StockMovementType::Out,
-            'grade' => 'B',
-            'quantity' => 40.0,
-            'cost_per_unit' => 25.0,
-            'created_by' => $this->admin->id,
-            'received_by' => $this->admin->id,
-        ]);
-
-        // Purchaser tries to edit bill again to 90 kg
-        app(PurchaserBusinessDayService::class)->updateBusinessDayBill($grn1, [
-            'bill_number' => 'BILL-PARTIAL-001-REV2',
-            'items' => [
-                [
-                    'id' => $grnItem1->id,
-                    'product_id' => $this->tomato->id,
-                    'received_qty' => 90.0,
-                    'received_unit' => 'kg',
-                    'variance' => 0.0,
-                    'unit_price' => 25.0,
-                ],
-            ],
-        ], $this->admin->id);
-
-        // Batch and IN movement should NOT be overwritten because stock was consumed!
-        $batch1->refresh();
-        $inMovement->refresh();
-        $this->assertEquals(110.0, (float) $batch1->total_kg);
-        $this->assertEquals(110.0, (float) $inMovement->quantity);
-
-        // 5. Deliver remaining 80 kg on a second GRN
-        $cart2 = PurchaserCart::create([
-            'business_day_id' => $this->businessDay->id,
-            'business_date' => $today,
-            'user_id' => $this->admin->id,
-            'cart_number' => uniqid('CART-'),
-            'purchase_source' => 'warehouse',
-            'status' => 'billed',
-        ]);
-
-        $grn2 = GoodsReceived::create([
-            'grn_number' => 'GRN-PARTIAL-002',
-            'purchase_order_id' => $po->id,
-            'purchaser_cart_id' => $cart2->id,
-            'business_day_id' => $this->businessDay->id,
-            'business_date' => $today,
-            'supplier_id' => $this->supplier->id,
-            'warehouse_id' => $this->warehouse->id,
-            'receipt_type' => 'normal',
-            'status' => 'pending_approval',
-            'received_at' => $today,
-            'created_by' => $this->admin->id,
-            'received_by' => $this->admin->id,
-        ]);
-
-        $grnItem2 = GoodsReceivedItem::create([
-            'goods_received_id' => $grn2->id,
-            'purchase_order_item_id' => $poItem->id,
-            'product_id' => $this->tomato->id,
-            'grade' => 'B',
-            'received_qty' => 90.0, // Remaining balance fulfilled (110 + 90 = 200 kg)
-            'received_unit' => 'kg',
-            'variance' => 0.0,
-        ]);
-
-        $this->actingAs($this->receiver)->post(route('warehouse.receiver.process-receive-grn', $grn2->id), [
-            'warehouse_id' => $this->warehouse->id,
-            'items' => [
-                $grnItem2->id => [
-                    'warehouse_id' => $this->warehouse->id,
-                    'received_qty' => 90.0,
-                    'discrepancy_type' => 'none',
-                ],
-            ],
-        ]);
-
-        // Now cumulative received = 200 kg >= 200 kg, PO transitions to Closed
-        $po->refresh();
-        $this->assertSame(POStatus::Closed, $po->status);
     }
 
     /**

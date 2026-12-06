@@ -24,6 +24,8 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Illuminate\Testing\TestResponse;
+use Symfony\Component\Process\Process;
 use Tests\TestCase;
 
 class AdminCashbookInventoryReconciliationTest extends TestCase
@@ -299,11 +301,15 @@ class AdminCashbookInventoryReconciliationTest extends TestCase
         $response->assertSee('Red Onion');
         $response->assertSee($advTomato->grn_number);
         $response->assertSee($advOnion->grn_number);
-        $response->assertSee('100.00');
-        $response->assertSee('60.00');
+        $rows = $response->viewData('rows')->keyBy('product_id');
+        $this->assertCount(2, $rows);
+        $this->assertSame(100.0, $rows[$this->tomato->id]['advance_qty']);
+        $this->assertSame(60.0, $rows[$this->onion->id]['advance_qty']);
+        $this->assertSame(160.0, $response->viewData('summary')['total_advance_qty']);
+        $this->assertSame(2, $response->viewData('managerSummary')['advance_receives']['count']);
     }
 
-    public function test_unbilled_inventory_renders_open_advances_with_remaining_balance(): void
+    public function test_current_comparison_scopes_advance_receipts_to_selected_business_date(): void
     {
         $adv1 = $this->createAdvanceGrn($this->warehouseA, $this->tomato, 100.0, '2026-09-01');
         $adv2 = $this->createAdvanceGrn($this->warehouseA, $this->tomato, 50.0, '2026-09-02');
@@ -314,10 +320,13 @@ class AdminCashbookInventoryReconciliationTest extends TestCase
             'warehouse_id' => $this->warehouseA->id,
         ]));
         $res->assertOk();
-        $res->assertSee($adv1->grn_number);
+        $res->assertDontSee($adv1->grn_number);
         $res->assertSee($adv2->grn_number);
-        $res->assertSee('100.00');
-        $res->assertSee('50.00');
+        $row = $res->viewData('rows')->sole();
+        $this->assertSame(50.0, $row['advance_qty']);
+        $this->assertSame(50.0, $row['unmatched_adv_qty']);
+        $this->assertSame($adv2->id, $res->viewData('managerSummary')['advance_receives']['items'][0]['id']);
+        $this->assertDatabaseHas('goods_received', ['id' => $adv1->id, 'deleted_at' => null]);
     }
 
     public function test_daily_inventory_search_and_pagination(): void
@@ -332,20 +341,24 @@ class AdminCashbookInventoryReconciliationTest extends TestCase
         ]));
 
         $response->assertOk();
-        $response->assertSee('Tomato Hybrid');
-        $response->assertDontSee('Red Onion');
+        $state = $this->comparisonClient($response, ['search' => 'TOM-001', 'perPage' => 1]);
+        $this->assertSame([$this->tomato->id], array_column($state['rows'], 'product_id'));
+        $this->assertSame([$this->tomato->id], array_column($state['page'], 'product_id'));
+        $this->assertSame(1, $state['pages']);
+        $this->assertCount(2, $response->viewData('rows'));
     }
 
     // ─────────────────────────────────────────────────────────────────────────
     // 2. PENDING BILLS TESTS
     // ─────────────────────────────────────────────────────────────────────────
 
-    public function test_pending_bills_section_shows_pending_and_partial_orders(): void
+    public function test_pending_receipts_include_unreceived_warehouse_purchase_order(): void
     {
         $poPending = PurchaseOrder::create([
             'supplier_id' => $this->supplier->id,
             'warehouse_id' => $this->warehouseA->id,
-            'destination_shop_id' => $this->shop->id,
+            'destination_shop_id' => null,
+            'fulfillment_type' => 'warehouse',
             'po_number' => 'PO-PENDING-001',
             'status' => POStatus::Approved,
             'order_date' => '2026-09-02',
@@ -361,13 +374,19 @@ class AdminCashbookInventoryReconciliationTest extends TestCase
 
         $response = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
             'tab' => 'pending_bills',
+            'date' => '2026-09-02',
             'warehouse_id' => $this->warehouseA->id,
         ]));
 
         $response->assertOk();
         $response->assertSee('PO-PENDING-001');
         $response->assertSee('Green Valley Farms');
-        $response->assertSee('100.00');
+        $this->assertSame(1, $response->viewData('pendingBillsCount'));
+        $pending = $response->viewData('pendingBillsList')[0];
+        $this->assertSame('po', $pending['type']);
+        $this->assertSame($poPending->id, $pending['id']);
+        $this->assertSame(100.0, $pending['qty']);
+        $this->assertTrue($response->viewData('rows')->isEmpty());
     }
 
     public function test_fully_received_orders_are_excluded_from_pending_bills(): void
@@ -415,19 +434,24 @@ class AdminCashbookInventoryReconciliationTest extends TestCase
     // 3. ADVANCE BILLS & RETENTION TESTS
     // ─────────────────────────────────────────────────────────────────────────
 
-    public function test_advance_bills_shows_open_advances_regardless_of_age(): void
+    public function test_historical_comparison_preserves_advance_quantity_on_its_business_date(): void
     {
         // Old open advance received 30 days ago
         $oldAdvance = $this->createAdvanceGrn($this->warehouseA, $this->tomato, 150.0, '2026-08-01', 'bill_pending');
 
         $response = $this->actingAs($this->adminUser)->get(route('admin.cashbook.inventory', [
             'tab' => 'unbilled_inventory',
+            'date' => '2026-08-01',
             'warehouse_id' => $this->warehouseA->id,
         ]));
 
         $response->assertOk();
         $response->assertSee($oldAdvance->grn_number);
-        $response->assertSee('150.00');
+        $this->assertSame('2026-08-01', $response->viewData('date'));
+        $row = $response->viewData('rows')->sole();
+        $this->assertSame(150.0, $row['advance_qty']);
+        $this->assertSame(150.0, $row['unmatched_adv_qty']);
+        $this->assertSame($oldAdvance->id, $response->viewData('managerSummary')['advance_receives']['items'][0]['id']);
     }
 
     public function test_cleared_advances_are_hidden_from_unbilled_inventory(): void
@@ -1166,5 +1190,21 @@ class AdminCashbookInventoryReconciliationTest extends TestCase
         $this->assertEquals($plannerOutput['summary']['partial_bills'], $apiSummary['partial_bills']);
         $this->assertEquals($plannerOutput['summary']['skipped_bills'], $apiSummary['skipped_bills']);
         $this->assertEquals($plannerOutput['summary']['matched_base_qty'], (float) $apiSummary['matched_base_qty']);
+    }
+
+    private function comparisonClient(TestResponse $response, array $overrides = []): array
+    {
+        $dom = new \DOMDocument;
+        $previous = libxml_use_internal_errors(true);
+        $dom->loadHTML($response->getContent());
+        libxml_clear_errors();
+        libxml_use_internal_errors($previous);
+        $node = (new \DOMXPath($dom))->query('//*[@x-data and contains(@x-data, "matchingAll")]')->item(0);
+        $this->assertNotNull($node);
+        $script = 'const state = eval("(" + process.argv[1] + ")"); Object.assign(state, JSON.parse(process.argv[2])); console.log(JSON.stringify({rows: state.filteredRows, page: state.paginatedRows, pages: state.totalPages, printUrl: state.printUrl, exportUrl: state.exportPdfUrl}));';
+        $process = new Process(['node', '-e', $script, $node->getAttribute('x-data'), json_encode($overrides, JSON_THROW_ON_ERROR)]);
+        $process->mustRun();
+
+        return json_decode($process->getOutput(), true, 512, JSON_THROW_ON_ERROR);
     }
 }

@@ -91,13 +91,17 @@ final class AdminShopOrderGradeConfigurationTest extends TestCase
         return $product;
     }
 
-    private function createShop(string $name, string $code, ?array $allowedGrades): Shop
+    private function createShop(string $name, string $code, ?array $allowedGrades, bool $multiGradeOrderingEnabled = false): Shop
     {
         return Shop::factory()->create([
             'name' => $name,
             'code' => $code,
             'shop_price_group_id' => $this->priceGroup->id,
-            'allowed_product_grades' => $allowedGrades,
+            'allowed_product_grades' => $allowedGrades === null ? null : [
+                'allowed' => $allowedGrades,
+                'default' => $allowedGrades[0] ?? 'A',
+                'enable_multi_grade_ordering' => $multiGradeOrderingEnabled,
+            ],
             'status' => 'active',
         ]);
     }
@@ -157,7 +161,7 @@ final class AdminShopOrderGradeConfigurationTest extends TestCase
 
     public function test_a_plus_b_default_b_shows_b_first_then_a(): void
     {
-        $shop = $this->createShop('AB Default B', 'AB_DEFB', ['B', 'A']);
+        $shop = $this->createShop('AB Default B', 'AB_DEFB', ['B', 'A'], multiGradeOrderingEnabled: true);
         $product = $this->createProductWithPrices('Tomato H', 'TOM-H');
 
         $response = $this->actingAs($this->admin)
@@ -178,7 +182,7 @@ final class AdminShopOrderGradeConfigurationTest extends TestCase
 
     public function test_a_plus_b_plus_c_default_b_shows_all_three(): void
     {
-        $shop = $this->createShop('ABC Default B', 'ABC_DEFB', ['B', 'A', 'C']);
+        $shop = $this->createShop('ABC Default B', 'ABC_DEFB', ['B', 'A', 'C'], multiGradeOrderingEnabled: true);
         $product = $this->createProductWithPrices('Tomato H', 'TOM-H');
 
         $response = $this->actingAs($this->admin)
@@ -199,7 +203,7 @@ final class AdminShopOrderGradeConfigurationTest extends TestCase
 
     public function test_b_plus_c_default_c_shows_c_first_then_b(): void
     {
-        $shop = $this->createShop('BC Default C', 'BC_DEFC', ['C', 'B']);
+        $shop = $this->createShop('BC Default C', 'BC_DEFC', ['C', 'B'], multiGradeOrderingEnabled: true);
         $product = $this->createProductWithPrices('Tomato H', 'TOM-H');
 
         $response = $this->actingAs($this->admin)
@@ -245,7 +249,7 @@ final class AdminShopOrderGradeConfigurationTest extends TestCase
 
     public function test_admin_creates_multi_grade_order_persists_separate_lines(): void
     {
-        $shop = $this->createShop('Ashirwad Multi', 'AV_ASHIRWAD_MULTI', ['B', 'C']);
+        $shop = $this->createShop('Ashirwad Multi', 'AV_ASHIRWAD_MULTI', ['B', 'C'], multiGradeOrderingEnabled: true);
         $product = $this->createProductWithPrices('Tomato H', 'TOM-H', 100.0, 80.0, 60.0);
 
         $response = $this->actingAs($this->admin)->post(route('purchasing.shop-orders.store', $shop), [

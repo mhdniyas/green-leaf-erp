@@ -299,7 +299,7 @@ class FinalInvoiceProtectionTest extends TestCase
             $order,
             [$orderItem->id => 45.0],
             [],
-            [$orderItem->id => 'return_to_warehouse'],
+            [$orderItem->id => 'none'],
             [$orderItem->id => 'loadout_mistake'],
             [],
             $this->admin->id,

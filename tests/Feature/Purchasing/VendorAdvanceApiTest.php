@@ -130,6 +130,7 @@ class VendorAdvanceApiTest extends TestCase
         $invoice = PurchaseInvoice::factory()->create([
             'supplier_id' => $this->supplier->id,
             'invoice_number' => 'INV-ABC-20260826-01',
+            'original_business_date' => '2026-08-26',
             'amount' => 20000.00,
             'discount_amount' => 0.00,
             'paid_amount' => 0.00,
@@ -184,6 +185,7 @@ class VendorAdvanceApiTest extends TestCase
         $invoice = PurchaseInvoice::factory()->create([
             'supplier_id' => $this->supplier->id,
             'invoice_number' => 'INV-ABC-PARTIAL',
+            'original_business_date' => '2026-08-26',
             'amount' => 8000.00,
             'discount_amount' => 0.00,
             'paid_amount' => 0.00,

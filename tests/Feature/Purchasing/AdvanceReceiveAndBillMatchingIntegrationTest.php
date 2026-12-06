@@ -23,6 +23,7 @@ use App\Models\StockMovement;
 use App\Models\Supplier;
 use App\Models\User;
 use App\Models\Warehouse;
+use App\Services\Inventory\StockLedgerService;
 use App\Services\Purchasing\AdvanceReceiveReconciliationService;
 use App\Services\Purchasing\GoodsReceivedService;
 use Database\Seeders\RolePermissionSeeder;
@@ -183,7 +184,9 @@ class AdvanceReceiveAndBillMatchingIntegrationTest extends TestCase
         $this->assertSame(BatchStatus::Pending, $carrotBatch->status);
         $this->assertEquals(50.0, (float) $carrotBatch->total_kg);
         $carrotMovement = StockMovement::where('batch_id', $carrotBatch->id)->where('type', StockMovementType::In->value)->first();
-        $this->assertNull($carrotMovement, 'Unsorted sort_required batch must not create sorted IN stock movement until segregation');
+        $this->assertNotNull($carrotMovement);
+        $this->assertSame('U', $carrotMovement->grade->value);
+        $this->assertEquals(50.0, (float) $carrotMovement->quantity);
 
         // 2. Repeated request (Flutter retry with same client_submission_id)
         $response2 = $this->postJson('/api/v1/purchasing/grns', $payload);
@@ -332,12 +335,14 @@ class AdvanceReceiveAndBillMatchingIntegrationTest extends TestCase
         $batchTomato->refresh();
         $inTomato->refresh();
         $this->assertEquals(120.0, (float) $batchTomato->total_kg);
-        $this->assertEquals(120.0, (float) $inTomato->quantity, 'StockMovement must synchronize with batch quantity on advance edit');
+        $this->assertEquals(100.0, (float) $inTomato->quantity, 'Original receipt evidence stays immutable');
+        $this->assertEquals(120.0, app(StockLedgerService::class)->batchLedgerAvailableQty($batchTomato));
 
         $batchPotato->refresh();
         $inPotato->refresh();
         $this->assertEquals(30.0, (float) $batchPotato->total_kg);
-        $this->assertEquals(30.0, (float) $inPotato->quantity, 'StockMovement must synchronize with batch reduction');
+        $this->assertEquals(50.0, (float) $inPotato->quantity, 'Original receipt evidence stays immutable');
+        $this->assertEquals(30.0, app(StockLedgerService::class)->batchLedgerAvailableQty($batchPotato));
 
         $grn->load('items', 'stockBatches.stockMovements');
         $this->assertCount(3, $grn->items);
@@ -429,7 +434,8 @@ class AdvanceReceiveAndBillMatchingIntegrationTest extends TestCase
         $batchTomato->refresh();
         $inTomato->refresh();
         $this->assertEquals(120.0, (float) $batchTomato->total_kg);
-        $this->assertEquals(120.0, (float) $inTomato->quantity);
+        $this->assertEquals(100.0, (float) $inTomato->quantity);
+        $this->assertEquals(50.0, app(StockLedgerService::class)->batchLedgerAvailableQty($batchTomato));
     }
 
     /**

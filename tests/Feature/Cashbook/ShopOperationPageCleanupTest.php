@@ -151,7 +151,7 @@ class ShopOperationPageCleanupTest extends TestCase
         for ($i = 1; $i <= 8; $i++) {
             ShopLedgerTransaction::query()->create([
                 'shop_id' => $this->shop->id,
-                'business_date' => now()->subDays(8 - $i)->toDateString(),
+                'business_date' => now()->startOfMonth()->addDays($i - 1)->toDateString(),
                 'entry_type_id' => $pettyType->id,
                 'entry_type_code' => 'company_to_petty',
                 'direction' => 'in',

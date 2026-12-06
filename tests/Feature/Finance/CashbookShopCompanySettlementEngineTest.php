@@ -20,6 +20,7 @@ use App\Services\Cashbook\CompanyMoneyPositionService;
 use App\Services\Cashbook\DailyLedgerService;
 use Database\Seeders\RolePermissionSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use Tests\TestCase;
 
@@ -241,6 +242,102 @@ class CashbookShopCompanySettlementEngineTest extends TestCase
         $this->assertEquals($this->kotakBank->id, $freshTxAfter->company_account_id);
     }
 
+    public function test_balance_recalculation_resolves_each_effective_rule_once_without_reusing_row_amounts(): void
+    {
+        $businessDate = '2026-08-29';
+        $amounts = array_map(fn (int $index): float => 1000.25 + $index, range(1, 40));
+        foreach ($amounts as $amount) {
+            $this->createPostedIncome($this->shop, $businessDate, $amount);
+        }
+        $accepted = $this->createPostedIncome($this->shop, $businessDate, 99.50);
+        $accepted->update(['status' => 'approved', 'pl_delta' => 12.50, 'settlement_delta' => 37.75]);
+        ShopLedgerTransaction::query()->create([
+            'shop_id' => $this->shop->id,
+            'business_date' => $businessDate,
+            'entry_type_id' => $this->rentType->id,
+            'amount' => 50.00,
+            'direction' => 'expense',
+            'funding_source' => 'sales',
+            'affects_expense' => true,
+            'affects_pl' => true,
+            'pl_delta' => -50.00,
+            'settlement_delta' => -50.00,
+            'status' => 'posted',
+            'entered_by' => $this->admin->id,
+        ]);
+
+        DB::flushQueryLog();
+        DB::enableQueryLog();
+        try {
+            $snapshot = $this->balanceCalculator->recalculate($this->shop->id, $businessDate);
+            $ruleQueries = collect(DB::getQueryLog())->filter(fn (array $query): bool => str_contains($query['query'], 'shop_ledger_entry_settings'));
+        } finally {
+            DB::disableQueryLog();
+        }
+
+        $this->assertCount(2, $ruleQueries);
+        $this->assertSame(array_sum($amounts) + 99.50, (float) $snapshot->total_sales);
+        $this->assertSame(array_sum($amounts) + 37.75, (float) $snapshot->settlement_increase);
+        $this->assertSame(50.00, (float) $snapshot->settlement_decrease);
+        $this->assertSame(array_sum($amounts) + 12.50 - 50.00, (float) $snapshot->net_pl);
+        $this->assertSame(37.75, (float) $accepted->fresh()->settlement_delta);
+        $this->assertSame(12.50, (float) $accepted->fresh()->pl_delta);
+        $this->assertSame($amounts, ShopLedgerTransaction::query()
+            ->where('shop_id', $this->shop->id)
+            ->where('entry_type_id', $this->cashSalesType->id)
+            ->where('status', 'posted')
+            ->orderBy('id')
+            ->get()
+            ->map(fn (ShopLedgerTransaction $transaction): float => (float) $transaction->settlement_delta)
+            ->all());
+    }
+
+    public function test_balance_recalculation_rule_reuse_respects_shop_date_versions_and_later_setting_changes(): void
+    {
+        $augustSetting = ShopLedgerEntrySetting::query()
+            ->where('shop_id', $this->shop->id)
+            ->where('entry_type_id', $this->cashSalesType->id)
+            ->firstOrFail();
+        $augustSetting->update(['effective_to' => '2026-08-31']);
+        $septemberSetting = $augustSetting->replicate();
+        $septemberSetting->fill([
+            'version' => 2,
+            'effective_from' => '2026-09-01',
+            'effective_to' => null,
+            'include_in_sales' => false,
+        ])->save();
+
+        $otherShop = Shop::factory()->create();
+        $otherSetting = $augustSetting->replicate();
+        $otherSetting->fill([
+            'shop_id' => $otherShop->id,
+            'effective_to' => null,
+            'include_in_sales' => false,
+            'include_in_pl' => false,
+        ])->save();
+
+        $augustFirst = $this->createPostedIncome($this->shop, '2026-08-31', 10.25);
+        $augustSecond = $this->createPostedIncome($this->shop, '2026-08-31', 20.50);
+        $september = $this->createPostedIncome($this->shop, '2026-09-01', 30.25);
+        $foreign = $this->createPostedIncome($otherShop, '2026-08-31', 40.25);
+
+        $augustSnapshot = $this->balanceCalculator->recalculate($this->shop->id, '2026-08-31');
+        $septemberSnapshot = $this->balanceCalculator->recalculate($this->shop->id, '2026-09-01');
+        $foreignSnapshot = $this->balanceCalculator->recalculate($otherShop->id, '2026-08-31');
+        $this->assertSame(30.75, (float) $augustSnapshot->settlement_increase);
+        $this->assertSame(0.00, (float) $septemberSnapshot->settlement_increase);
+        $this->assertSame(0.00, (float) $foreignSnapshot->settlement_increase);
+        $this->assertSame(30.25, (float) $september->fresh()->pl_delta);
+        $this->assertSame(0.00, (float) $foreign->fresh()->pl_delta);
+
+        $augustSetting->update(['include_in_sales' => false, 'include_in_pl' => false]);
+        $updated = $this->balanceCalculator->recalculate($this->shop->id, '2026-08-31');
+        $this->assertSame(0.00, (float) $updated->settlement_increase);
+        $this->assertSame(0.00, (float) $updated->net_pl);
+        $this->assertSame(0.00, (float) $augustFirst->fresh()->settlement_delta);
+        $this->assertSame(0.00, (float) $augustSecond->fresh()->settlement_delta);
+    }
+
     public function test_bidirectional_obligations_and_statement_formulas(): void
     {
         $date = '2026-08-20';
@@ -442,16 +539,35 @@ class CashbookShopCompanySettlementEngineTest extends TestCase
         ]);
         $this->dailyLedgerService->approveEntry($paytmTx['transaction'], $this->admin->id);
 
-        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', [
+        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', [
             'shop' => $this->profile->slug,
             'date' => $date,
         ]));
 
-        $response->assertOk();
-        $response->assertSee('Shop Settlement Statement');
-        $response->assertSee('Casio Veg OWES GREEN LEAF ₹8,000.00');
-        $response->assertSee('Destination account not configured');
-        $response->assertSee('Setup required');
+        $response->assertOk()
+            ->assertSee('Current Position')
+            ->assertSee('Balance After Allocation')
+            ->assertSee('Shop Owes Company')
+            ->assertSee('₹8,000.00');
+        $summary = $response->viewData('dailySettlement');
+        $this->assertSame(8000.0, $summary['settlement_summary']['outstanding_to_settle']);
+        $collection = collect($summary['collections'])->sole();
+        $this->assertSame($paytmTx['transaction']->id, $collection['id']);
+        $this->assertFalse($collection['has_account_mapping']);
+        $this->assertFalse($collection['can_verify']);
+        $this->assertSame('Destination account not configured', $collection['verification_block_reason']);
+
+        $balanceBefore = (float) $this->kotakBank->fresh()->current_balance;
+        $this->actingAs($this->admin)->post(route('admin.cashbook.shop.day.verify-selected', $this->profile->slug), [
+            'business_date' => $date,
+            'transaction_ids' => [$paytmTx['transaction']->id],
+        ])->assertRedirect()->assertSessionHas('error');
+        $this->assertStringContainsString('Configure a destination company account', session('error'));
+        $this->assertSame($balanceBefore, (float) $this->kotakBank->fresh()->current_balance);
+        $this->assertDatabaseMissing('cashbook_company_account_statement_entries', [
+            'source_id' => $paytmTx['transaction']->id,
+            'source_type' => $paytmTx['transaction']::class,
+        ]);
     }
 
     public function test_rent_and_expenses_funding_source_variations_and_greenleaf_payable_rules(): void
@@ -875,5 +991,24 @@ class CashbookShopCompanySettlementEngineTest extends TestCase
             [['ledger_transaction_id' => $veh['transaction']->id, 'amount' => 7000.00]],
             $this->admin->id
         );
+    }
+
+    private function createPostedIncome(Shop $shop, string $businessDate, float $amount): ShopLedgerTransaction
+    {
+        return ShopLedgerTransaction::query()->create([
+            'shop_id' => $shop->id,
+            'business_date' => $businessDate,
+            'entry_type_id' => $this->cashSalesType->id,
+            'amount' => $amount,
+            'direction' => 'income',
+            'funding_source' => 'none',
+            'affects_sales' => true,
+            'affects_income' => true,
+            'affects_pl' => true,
+            'pl_delta' => $amount,
+            'settlement_delta' => $amount,
+            'status' => 'posted',
+            'entered_by' => $this->admin->id,
+        ]);
     }
 }

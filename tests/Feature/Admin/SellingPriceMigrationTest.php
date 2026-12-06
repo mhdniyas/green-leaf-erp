@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Tests\Feature\Admin;
 
 use Illuminate\Foundation\Testing\RefreshDatabase;
-use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Schema;
 use Tests\TestCase;
 
@@ -22,7 +21,15 @@ class SellingPriceMigrationTest extends TestCase
         $this->assertTrue(Schema::hasTable('shop_product_selling_prices'));
 
         // 2. Rollback the 4 selling price migrations (3 batches: 90, 89, 88)
-        Artisan::call('migrate:rollback', ['--step' => 4]);
+        $migrations = array_map(fn (string $name) => require database_path('migrations/'.$name.'.php'), [
+            '2026_11_04_130000_create_selling_price_categories_table',
+            '2026_11_04_130001_add_selling_price_category_id_to_products_table',
+            '2026_11_04_131000_create_product_selling_prices_table',
+            '2026_11_04_132000_create_shop_product_selling_prices_table',
+        ]);
+        foreach (array_reverse($migrations) as $migration) {
+            $migration->down();
+        }
 
         // Verify tables and added columns are cleanly dropped
         $this->assertFalse(Schema::hasTable('shop_product_selling_prices'));
@@ -31,7 +38,9 @@ class SellingPriceMigrationTest extends TestCase
         $this->assertFalse(Schema::hasTable('selling_price_categories'));
 
         // 3. Re-migrate forward
-        Artisan::call('migrate');
+        foreach ($migrations as $migration) {
+            $migration->up();
+        }
 
         // Verify tables and added columns are cleanly restored
         $this->assertTrue(Schema::hasTable('selling_price_categories'));

@@ -17,6 +17,7 @@ use App\Models\StockMovement;
 use App\Models\Supplier;
 use App\Models\User;
 use App\Models\Warehouse;
+use App\Repositories\Inventory\StockMovementRepository;
 use App\Services\Purchasing\DailyAdvanceMatchExecutionService;
 use App\Services\Purchasing\DailyAdvanceMatchPlanningService;
 use Database\Seeders\RolePermissionSeeder;
@@ -86,8 +87,10 @@ class DailyAdvanceMatchExecutionTest extends TestCase
 
         // Capture state before execution
         $stockMovementsBefore = StockMovement::count();
-        $advanceBatchQtyBefore = (float) $advanceBatch->current_quantity;
-        $billBatchQtyBefore = (float) $billBatch->current_quantity;
+        $advanceBatchQtyBefore = (float) $advanceBatch->total_kg;
+        $stockRepository = app(StockMovementRepository::class);
+        $physicalStockBefore = $stockRepository->currentStockForProduct($this->apple->id, $this->warehouseA->id);
+        $this->assertSame(50.0, $physicalStockBefore);
 
         // Plan
         $plan = $this->planningService->buildDailyPlan($this->warehouseA->id, $date, null, 100, $this->adminUser->id);
@@ -121,8 +124,10 @@ class DailyAdvanceMatchExecutionTest extends TestCase
 
         // 3. ZERO INVENTORY EFFECT
         $this->assertSame($stockMovementsBefore, StockMovement::count(), 'Stock movements should not be created');
-        $this->assertSame($advanceBatchQtyBefore, (float) $advanceBatch->fresh()->current_quantity, 'Advance stock batch quantity should not change');
-        $this->assertSame($billBatchQtyBefore, (float) $billBatch->fresh()->current_quantity, 'Bill stock batch quantity should not change');
+        $this->assertSame($advanceBatchQtyBefore, (float) $advanceBatch->fresh()->total_kg, 'Received advance quantity must not change');
+        $this->assertSame($physicalStockBefore, $stockRepository->currentStockForProduct($this->apple->id, $this->warehouseA->id));
+        $this->assertTrue($billBatch->fresh()->warehouse_receive_pending);
+        $this->assertSame(0.0, (float) $billBatch->fresh()->total_kg, 'Only unreceived bill metadata is reconciled');
     }
 
     public function test_partial_bill_and_partial_advance_retains_remaining(): void
@@ -148,6 +153,9 @@ class DailyAdvanceMatchExecutionTest extends TestCase
 
         $this->assertSame('completed', $result['status']);
         $this->assertSame(30.0, (float) $result['summary']['matched_base_qty']);
+        $this->assertSame(30.0, app(StockMovementRepository::class)->currentStockForProduct($this->apple->id, $this->warehouseA->id));
+        $this->assertTrue($billGrn->stockBatches()->firstOrFail()->warehouse_receive_pending);
+        $this->assertSame(20.0, (float) $billGrn->stockBatches()->firstOrFail()->total_kg);
         $this->assertSame(1, $result['summary']['advances_fully_cleared']);
 
         // Check new plan for remaining 20kg bill
@@ -230,8 +238,6 @@ class DailyAdvanceMatchExecutionTest extends TestCase
             'reference' => 'BATCH-'.uniqid(),
             'total_kg' => $qty,
             'cost_per_kg' => 50.0,
-            'quantity' => $qty,
-            'current_quantity' => $qty,
             'received_at' => $date,
             'warehouse_receive_pending' => false,
             'status' => 'pending',
@@ -294,10 +300,8 @@ class DailyAdvanceMatchExecutionTest extends TestCase
             'reference' => 'BATCH-'.uniqid(),
             'total_kg' => $qty,
             'cost_per_kg' => 50.0,
-            'quantity' => $qty,
-            'current_quantity' => $qty,
             'received_at' => $date,
-            'warehouse_receive_pending' => false,
+            'warehouse_receive_pending' => true,
             'status' => 'pending',
             'created_by' => $this->adminUser->id,
         ]);

@@ -17,6 +17,7 @@ use App\Models\PurchaseOrderItem;
 use App\Models\StockBatch;
 use App\Models\StockMovement;
 use App\Models\User;
+use App\Services\Inventory\LegacyStockMutationGuard;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
@@ -298,6 +299,12 @@ class DailyAdvanceMatchExecutionService
 
         if (! $billGrn || $billGrn->status !== 'approved' || ! $this->readScope->receiptMatchesWarehouse($billGrn, $warehouseId)) {
             $item->update(['status' => 'skipped', 'reason_code' => 'target_state_changed']);
+
+            return;
+        }
+
+        if (LegacyStockMutationGuard::hasConfirmedReceipt($billGrn)) {
+            $item->update(['status' => 'skipped', 'reason_code' => 'confirmed_stock_requires_inventory_workflow']);
 
             return;
         }

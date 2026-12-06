@@ -9,6 +9,7 @@ use App\Models\Cashbook\CompanyAccount;
 use App\Models\Cashbook\CompanyAccountStatementEntry;
 use App\Models\Cashbook\CompanyPaymentReconciliation;
 use App\Models\Cashbook\LedgerEntryType;
+use App\Models\Cashbook\ShopLedgerEntrySetting;
 use App\Models\Cashbook\ShopLedgerProfile;
 use App\Models\Shop;
 use App\Models\ShopInvoicePaymentRequest;
@@ -18,6 +19,7 @@ use App\Services\Cashbook\ShopPaymentLedgerReconciliationService;
 use Database\Seeders\RolePermissionSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Str;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\TestCase;
 
 class AdminDeleteShopPaymentTest extends TestCase
@@ -79,10 +81,25 @@ class AdminDeleteShopPaymentTest extends TestCase
             LedgerEntryType::query()->firstOrCreate(['code' => $entryType['code']], $entryType + ['active' => true]);
         }
 
+        ShopLedgerEntrySetting::query()->create([
+            'shop_id' => $this->shop->id,
+            'entry_type_id' => LedgerEntryType::query()->where('code', 'rent_expense')->value('id'),
+            'version' => 1,
+            'effective_from' => today()->toDateString(),
+            'enabled' => true,
+            'default_funding_source' => 'sales',
+            'allowed_funding_sources' => ['sales'],
+            'include_in_expense' => true,
+            'include_in_pl' => true,
+            'settlement_behavior' => 'decrease',
+            'petty_behavior' => 'none',
+            'company_pending_behavior' => 'none',
+        ]);
+
         $this->reconciliationService = app(ShopPaymentLedgerReconciliationService::class);
     }
 
-    public function test_admin_sees_delete_payment_action_in_modal(): void
+    public function test_admin_sees_received_payment_and_current_receipt_history_actions(): void
     {
         $payment = $this->reconciliationService->recordReceivedPayment($this->shop, [
             'amount' => 1500.00,
@@ -93,14 +110,15 @@ class AdminDeleteShopPaymentTest extends TestCase
             'notes' => 'Test modal view',
         ], $this->admin->id);
 
-        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', [
+        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', [
             'shop' => $this->profile->slug,
         ]));
 
         $response->assertOk();
-        $response->assertSee('Delete Payment');
-        $response->assertSee(route('admin.cashbook.shop.payments.destroy', $this->profile->slug));
-        $response->assertSee('Are you sure you want to delete this payment? Any linked allocation or reconciliation will be reversed where required.');
+        $response->assertSee('Verified Payments Received');
+        $response->assertSee($payment->payment_reference);
+        $response->assertSee('Receive Shop Payment');
+        $response->assertSee(route('admin.cashbook.shop.history.payments', $this->profile->slug), false);
     }
 
     public function test_non_admin_does_not_see_delete_payment_action(): void
@@ -114,7 +132,7 @@ class AdminDeleteShopPaymentTest extends TestCase
             'notes' => 'Test modal view',
         ], $this->admin->id);
 
-        $response = $this->actingAs($this->nonAdmin)->get(route('admin.cashbook.shop.show', [
+        $response = $this->actingAs($this->nonAdmin)->get(route('admin.cashbook.shop.overview', [
             'shop' => $this->profile->slug,
         ]));
 
@@ -192,18 +210,21 @@ class AdminDeleteShopPaymentTest extends TestCase
         $this->assertEquals($initialBalance, (float) $this->companyAccount->fresh()->current_balance);
     }
 
-    public function test_admin_can_delete_partially_and_fully_allocated_payment(): void
+    #[TestWith([2000.00])]
+    #[TestWith([5000.00])]
+    public function test_admin_can_delete_partially_and_fully_allocated_payment(float $allocationAmount): void
     {
         $ledgerService = app(DailyLedgerService::class);
         $tx = $ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => now()->toDateString(),
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 5000.00,
-            'funding_source' => 'none',
+            'funding_source' => 'sales',
             'entered_by' => $this->admin->id,
         ])['transaction'];
 
+        $initialBalance = (float) $this->companyAccount->fresh()->current_balance;
         $payment = $this->reconciliationService->recordReceivedPayment($this->shop, [
             'amount' => 5000.00,
             'payment_date' => now()->toDateString(),
@@ -212,15 +233,14 @@ class AdminDeleteShopPaymentTest extends TestCase
             'payment_reference' => 'REF-ALLOCATED',
         ], $this->admin->id);
 
-        // Allocate 2000 of 5000
         $this->reconciliationService->allocatePayment($payment, [
-            ['ledger_transaction_id' => $tx->id, 'amount' => 2000.00],
+            ['ledger_transaction_id' => $tx->id, 'amount' => $allocationAmount],
         ], $this->admin->id);
 
         $this->assertDatabaseHas('shop_payment_ledger_allocations', [
             'payment_request_id' => $payment->id,
             'shop_ledger_transaction_id' => $tx->id,
-            'amount' => 2000.00,
+            'amount' => $allocationAmount,
         ]);
 
         // Delete payment
@@ -240,6 +260,7 @@ class AdminDeleteShopPaymentTest extends TestCase
         $this->assertDatabaseMissing('shop_invoice_payment_requests', [
             'id' => $payment->id,
         ]);
+        $this->assertSame($initialBalance, (float) $this->companyAccount->fresh()->current_balance);
     }
 
     public function test_admin_can_delete_payment_reconciled_with_imported_statement(): void

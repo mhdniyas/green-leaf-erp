@@ -403,10 +403,10 @@
 
                             {{-- Available Stock --}}
                             <div class="md:col-span-1">
-                                <label class="mb-1 block text-[11px] font-bold uppercase tracking-wider text-slate-500">Available</label>
+                                <label class="mb-1 block text-[11px] font-bold uppercase tracking-wider text-slate-500">Available (all)</label>
                                 <div class="flex h-9 items-center rounded-xl border border-slate-200 bg-slate-100 px-2.5 text-xs font-mono font-bold text-slate-700">
                                     <span x-show="row.loading_stock">...</span>
-                                    <span x-show="!row.loading_stock" x-text="row.available_qty !== null ? Number(row.available_qty).toFixed(3) : '—'"></span>
+                                    <span x-show="!row.loading_stock" x-text="stockQuantity(row.warehouse_stock_total, row)"></span>
                                 </div>
                             </div>
 
@@ -448,6 +448,10 @@
                             </div>
                         </div>
 
+                        <div x-show="!row.loading_stock && row.warehouse_stock_total !== null"
+                             class="mt-2 text-xs text-slate-600" role="status" aria-live="polite">
+                            <span x-text="stockBreakdown(row)"></span>
+                        </div>
                         <div x-show="row.stock_error" class="mt-2 text-[11px] font-semibold text-rose-600" x-text="row.stock_error"></div>
                     </div>
                 </template>
@@ -534,7 +538,7 @@ function warehouseCreditNoteForm(config) {
         inventorySelectorPrepareUrl: config.inventorySelectorPrepareUrl,
         creditNoteUuid: config.creditNoteUuid || '',
         isOpeningInventorySelector: false,
-        rows: config.rows || [],
+        rows: (config.rows || []).map(row => ({ ...row, warehouse_stock_total: null, grade_stock: null })),
         saveAction: 'draft',
         isSubmitting: false,
         showFinalizeConfirm: false,
@@ -693,6 +697,8 @@ function warehouseCreditNoteForm(config) {
                 valuation_rate: '0',
                 notes: '',
                 available_qty: null,
+                warehouse_stock_total: null,
+                grade_stock: null,
                 loading_stock: false,
                 stock_error: '',
                 stock_req_seq: 0,
@@ -714,6 +720,8 @@ function warehouseCreditNoteForm(config) {
         onProductSearchInput(index, query) {
             this.activeSearchIndex = index;
             this.rows[index].product_id = '';
+            this.rows[index].stock_req_seq = (Number(this.rows[index].stock_req_seq) || 0) + 1;
+            this.clearRowStock(this.rows[index]);
             clearTimeout(this.searchTimer);
             this.searchTimer = setTimeout(() => {
                 this.performProductSearch(query);
@@ -746,7 +754,33 @@ function warehouseCreditNoteForm(config) {
         },
 
         refreshAllStock() {
+            this.rows.forEach(row => {
+                row.stock_req_seq = (Number(row.stock_req_seq) || 0) + 1;
+                this.clearRowStock(row);
+            });
             this.fetchBulkRowStock();
+        },
+
+        clearRowStock(row) {
+            row.available_qty = null;
+            row.warehouse_stock_total = null;
+            row.grade_stock = null;
+            row.loading_stock = false;
+            row.stock_error = '';
+        },
+
+        stockQuantity(quantity, row) {
+            if (quantity === null || quantity === undefined) return '—';
+            const baseUnit = row.units?.[0]?.unit || row.unit || 'kg';
+            return `${Number(quantity).toFixed(3)} ${baseUnit}`;
+        },
+
+        stockBreakdown(row) {
+            const labels = { A: 'Sorted A', B: 'Sorted B', C: 'Sorted C', U: 'Mixed' };
+            return Object.entries(labels)
+                .filter(([grade]) => Number(row.grade_stock?.[grade] || 0) > 0)
+                .map(([grade, label]) => `${label}: ${this.stockQuantity(row.grade_stock[grade], row)}`)
+                .join(' · ');
         },
 
         async fetchBulkRowStock() {
@@ -763,8 +797,10 @@ function warehouseCreditNoteForm(config) {
             const seqByRow = new Map();
 
             targetRows.forEach((row) => {
-                const seq = ++row.stock_req_seq;
+                const seq = (Number(row.stock_req_seq) || 0) + 1;
+                row.stock_req_seq = seq;
                 seqByRow.set(row, seq);
+                this.clearRowStock(row);
                 row.loading_stock = true;
                 row.stock_error = '';
                 const key = `${Number(row.product_id)}:${String(row.grade || 'A').toUpperCase()}`;
@@ -804,6 +840,8 @@ function warehouseCreditNoteForm(config) {
                     const entry = map[key];
                     if (entry) {
                         row.available_qty = entry.available_qty ?? null;
+                        row.warehouse_stock_total = entry.warehouse_stock_total ?? null;
+                        row.grade_stock = entry.grade_stock ?? null;
                         const action = this.rowEffectiveAction(row);
                         if (action !== 'in' || !row.valuation_rate || Number(row.valuation_rate) === 0) {
                             row.valuation_rate = entry.estimated_fifo_rate ?? 0;
@@ -830,11 +868,13 @@ function warehouseCreditNoteForm(config) {
         async fetchRowStock(index) {
             const row = this.rows[index];
             if (!this.warehouseId || !row.product_id) {
-                row.available_qty = null;
+                this.clearRowStock(row);
                 return;
             }
 
-            const seq = ++row.stock_req_seq;
+            const seq = (Number(row.stock_req_seq) || 0) + 1;
+            row.stock_req_seq = seq;
+            this.clearRowStock(row);
             row.loading_stock = true;
             row.stock_error = '';
 
@@ -850,7 +890,9 @@ function warehouseCreditNoteForm(config) {
                     return;
                 }
 
-                row.available_qty = data.available_qty ?? 0;
+                row.available_qty = data.available_qty ?? null;
+                row.warehouse_stock_total = data.warehouse_stock_total ?? null;
+                row.grade_stock = data.grade_stock ?? null;
                 const action = this.rowEffectiveAction(row);
                 if (action !== 'in' || !row.valuation_rate || Number(row.valuation_rate) === 0) {
                     row.valuation_rate = data.estimated_fifo_rate ?? 0;

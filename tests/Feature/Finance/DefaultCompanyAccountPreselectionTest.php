@@ -11,6 +11,7 @@ use App\Models\JournalEntry;
 use App\Models\PurchaserCredit;
 use App\Models\User;
 use App\Services\Finance\PurchaserFinanceService;
+use Dom\HTMLDocument;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
@@ -124,13 +125,11 @@ class DefaultCompanyAccountPreselectionTest extends TestCase
     {
         $res = $this->actingAs($this->admin)->get(route('admin.cashbook.finance.purchase.purchasers.show', [
             'purchaser' => $this->purchaser->public_uuid,
-            'tab' => 'finance',
+            'tab' => 'funding',
         ]));
 
         $res->assertOk();
-        // Check that option for default bank has selected attribute
-        $res->assertSee('value="'.$this->defaultBank->id.'" selected', false);
-        $res->assertDontSee('value="'.$this->secondaryBank->id.'" selected', false);
+        $this->assertSelectedFundingAccount($res->getContent(), $this->defaultBank->id);
     }
 
     public function test_changing_default_account_affects_preselection(): void
@@ -141,12 +140,11 @@ class DefaultCompanyAccountPreselectionTest extends TestCase
 
         $res = $this->actingAs($this->admin)->get(route('admin.cashbook.finance.purchase.purchasers.show', [
             'purchaser' => $this->purchaser->public_uuid,
-            'tab' => 'finance',
+            'tab' => 'funding',
         ]));
 
         $res->assertOk();
-        $res->assertSee('value="'.$this->cashAccount->id.'" selected', false);
-        $res->assertDontSee('value="'.$this->defaultBank->id.'" selected', false);
+        $this->assertSelectedFundingAccount($res->getContent(), $this->cashAccount->id);
     }
 
     public function test_funding_created_with_preselected_account_remains_unmatched_and_creates_single_journal(): void
@@ -204,5 +202,13 @@ class DefaultCompanyAccountPreselectionTest extends TestCase
         foreach ($accounts as $acc) {
             $this->assertFalse(CompanyAccount::isSelected($acc, null, $accounts));
         }
+    }
+
+    private function assertSelectedFundingAccount(string $html, int $accountId): void
+    {
+        $document = HTMLDocument::createFromString($html, LIBXML_NOERROR);
+        $options = $document->querySelectorAll('#funding-account option[selected]');
+        $this->assertCount(1, $options);
+        $this->assertSame((string) $accountId, $options->item(0)->getAttribute('value'));
     }
 }

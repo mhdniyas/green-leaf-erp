@@ -7,6 +7,7 @@ namespace App\Console\Commands\Purchasing;
 use App\Models\BillReconciliation;
 use App\Models\GoodsReceived;
 use App\Models\Warehouse;
+use App\Services\Inventory\LegacyStockMutationGuard;
 use App\Services\Purchasing\AdvanceAvailableBalanceCalculator;
 use App\Services\Purchasing\WarehouseReceiptReadScope;
 use Illuminate\Console\Command;
@@ -34,6 +35,12 @@ class RepairStaleReconciliationsCommand extends Command
 
     public function handle(AdvanceAvailableBalanceCalculator $calc, WarehouseReceiptReadScope $readScope): int
     {
+        if ((bool) $this->option('apply')) {
+            $this->error(LegacyStockMutationGuard::MESSAGE);
+
+            return self::FAILURE;
+        }
+
         $isApply = (bool) $this->option('apply');
         $warehouseFilter = $this->option('warehouse') !== null ? (int) $this->option('warehouse') : null;
 

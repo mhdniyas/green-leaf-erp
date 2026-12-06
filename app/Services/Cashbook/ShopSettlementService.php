@@ -1339,7 +1339,7 @@ class ShopSettlementService
         } elseif (! $isPreOpening) {
             $previousSnapshot = ShopDailyLedgerSnapshot::query()
                 ->where('shop_id', $shopId)
-                ->where('business_date', '>=', $accountingStartDate)
+                ->when($accountingStartDate !== null, fn ($query) => $query->where('business_date', '>=', $accountingStartDate))
                 ->where('business_date', '<', $startDate)
                 ->orderByDesc('business_date')
                 ->first();

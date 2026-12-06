@@ -1036,7 +1036,7 @@ class CompleteWarehouseSegregationLifecycleTest extends TestCase
         );
 
         // Assert full reconciliation holds!
-        $this->assertTrue($reconciliation['is_fully_reconciled']);
+        $this->assertTrue($reconciliation['is_fully_reconciled'], json_encode($reconciliation, JSON_PRETTY_PRINT));
         $this->assertTrue($reconciliation['total']['reconciled']);
 
         // Check total movements conservation:
@@ -1101,6 +1101,25 @@ class CompleteWarehouseSegregationLifecycleTest extends TestCase
         $sumGradeBalances = $gradeA['available_stock'] + $gradeB['available_stock'] + $gradeC['available_stock'] + $gradeU['available_stock'];
         $this->assertSame(160.0, $sumGradeBalances);
         $this->assertSame($reconciliation['total']['physical_available'], $sumGradeBalances);
+        StockMovement::create([
+            'product_id' => $this->tomato->id,
+            'batch_id' => $batchMixed->id,
+            'warehouse_id' => $this->vegWarehouse->id,
+            'created_by' => $this->receiver->id,
+            'grade' => 'U',
+            'type' => StockMovementType::Sale->value,
+            'quantity' => 3.0,
+            'cost_per_unit' => 20.0,
+            'notes' => null,
+        ]);
+        $movementsBeforeReconciliation = StockMovement::orderBy('id')->get()->map->getAttributes()->all();
+        $afterSale = $this->stockLedgerService->reconcileInventory($this->tomato->id, $this->vegWarehouse->id);
+        $this->assertTrue($afterSale['is_fully_reconciled'], json_encode($afterSale));
+        $this->assertSame(88.0, $afterSale['total']['physical_consumption']);
+        $this->assertSame(157.0, $afterSale['total']['physical_available']);
+        $this->assertSame(117.0, $afterSale['by_grade']['U']['available_stock']);
+        $this->assertSame($movementsBeforeReconciliation, StockMovement::orderBy('id')->get()->map->getAttributes()->all());
+
     }
 
     /**
@@ -1311,7 +1330,7 @@ class CompleteWarehouseSegregationLifecycleTest extends TestCase
             warehouseId: $this->vegWarehouse->id
         );
 
-        $this->assertTrue($reconciliation['is_fully_reconciled']);
+        $this->assertTrue($reconciliation['is_fully_reconciled'], json_encode($reconciliation, JSON_PRETTY_PRINT));
         $this->assertTrue($reconciliation['total']['reconciled']);
 
         // Check total movements conservation:

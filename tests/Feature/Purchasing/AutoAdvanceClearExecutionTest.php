@@ -410,7 +410,7 @@ class AutoAdvanceClearExecutionTest extends TestCase
         $this->assertEquals(1, GoodsReceived::openWarehouseAdvance($this->warehouseA->id)->count());
     }
 
-    public function test_approved_bill_available_match_removes_duplicate_bill_inventory(): void
+    public function test_approved_bill_available_match_cannot_change_confirmed_inventory(): void
     {
         Sanctum::actingAs($this->warehouseUser);
 
@@ -441,8 +441,9 @@ class AutoAdvanceClearExecutionTest extends TestCase
         $stockMovementCountBefore = StockMovement::count();
 
         $preview = $this->getJson("/api/v1/purchasing/grns/auto-clear-preview?warehouse_id={$this->warehouseA->id}")->json('data');
-        $this->assertEquals(1, $preview['summary']['ready_bills']);
-        $this->assertEquals($billGrn->id, $preview['ready_bills'][0]['source_goods_received_id']);
+        $this->assertEquals(0, $preview['summary']['ready_bills']);
+        $this->assertEquals($billGrn->id, $preview['skipped_bills'][0]['source_goods_received_id']);
+        $this->assertSame('confirmed_stock_requires_inventory_workflow', $preview['skipped_bills'][0]['reason']);
 
         $response = $this->postJson('/api/v1/purchasing/grns/auto-clear', [
             'warehouse_id' => $this->warehouseA->id,
@@ -451,12 +452,12 @@ class AutoAdvanceClearExecutionTest extends TestCase
         ]);
 
         $response->assertOk();
-        $this->assertEquals(1, $response->json('data.summary.processed'));
-        $this->assertEquals(60.0, (float) AdvanceReceiveMatch::where('bill_goods_received_id', $billGrn->id)->sum('base_qty'));
+        $this->assertEquals(0, $response->json('data.summary.processed'));
+        $this->assertEquals(0.0, (float) AdvanceReceiveMatch::where('bill_goods_received_id', $billGrn->id)->sum('base_qty'));
         $this->assertEquals('bill_available', $billGrn->fresh()->bill_status);
-        $this->assertEquals(0.0, (float) $billBatch->fresh()->total_kg);
+        $this->assertEquals(60.0, (float) $billBatch->fresh()->total_kg);
         $this->assertFalse((bool) $billBatch->fresh()->warehouse_receive_pending);
-        $this->assertEquals($inventoryBefore - 60.0, (float) StockBatch::where('warehouse_id', $this->warehouseA->id)->sum('total_kg'));
+        $this->assertEquals($inventoryBefore, (float) StockBatch::where('warehouse_id', $this->warehouseA->id)->sum('total_kg'));
         $this->assertEquals($stockMovementCountBefore, StockMovement::count());
 
         $nextPreview = $this->getJson("/api/v1/purchasing/grns/auto-clear-preview?warehouse_id={$this->warehouseA->id}")->json('data');

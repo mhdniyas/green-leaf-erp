@@ -13,6 +13,7 @@ use App\Models\Cashbook\ShopSalaryBridgeSetting;
 use App\Models\Shop;
 use App\Models\User;
 use App\Services\Cashbook\ShopSalaryBridgeService;
+use App\Support\CashbookAccess;
 use Database\Seeders\Cashbook\LedgerEntryTypeSeeder;
 use Database\Seeders\RolePermissionSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -127,6 +128,8 @@ class CashbookSalarySettingsTest extends TestCase
 
     public function test_hr_manager_can_view_salary_settings_in_read_only_mode(): void
     {
+        $this->hrManager->givePermissionTo(CashbookAccess::SettingsView);
+
         $response = $this->actingAs($this->hrManager)->get(
             route('admin.cashbook.settings.shop.salary.index', $this->profile->slug)
         );

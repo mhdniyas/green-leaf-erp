@@ -164,6 +164,9 @@ class PurchaserCartSubmissionIdempotencyTest extends TestCase
         $res1 = $this->actingAs($this->purchaser)->post(route('purchaser.carts.submit'), $payload);
         $res1->assertRedirect();
         $res1->assertSessionHas('success');
+        $originalFinancialRecords = $this->financialRecordsSnapshot();
+        $originalCart = $cart->fresh()->getAttributes();
+        $originalItem = $item->fresh()->getAttributes();
 
         // Second submit (retry / double-submit)
         $res2 = $this->actingAs($this->purchaser)->post(route('purchaser.carts.submit'), $payload);
@@ -176,6 +179,9 @@ class PurchaserCartSubmissionIdempotencyTest extends TestCase
         $this->assertEquals(1, PurchaseInvoice::query()->where('purchaser_cart_id', $cart->id)->count());
         $this->assertEquals(1, PurchaserCredit::query()->where('purchaser_id', $this->purchaser->id)->count());
         $this->assertEquals(1, JournalEntry::query()->where('source_type', PurchaseInvoice::class)->count());
+        $this->assertSame($originalFinancialRecords, $this->financialRecordsSnapshot());
+        $this->assertSame($originalCart, $cart->fresh()->getAttributes());
+        $this->assertSame($originalItem, $item->fresh()->getAttributes());
     }
 
     public function test_opening_submitted_bill_page_redirects_safely_without_404(): void
@@ -272,11 +278,15 @@ class PurchaserCartSubmissionIdempotencyTest extends TestCase
                 $item1->id => ['unit_price' => 50.00],
             ],
         ]);
-        $res1->assertRedirect();
+        $res1->assertRedirect()->assertSessionHasNoErrors()->assertSessionHas('success');
         $this->assertEquals(1, PurchaseInvoice::query()->where('supplier_id', $this->supplier->id)->count());
+        $originalFinancialRecords = $this->financialRecordsSnapshot();
+        $originalCart2 = $cart2->fresh()->getAttributes();
+        $originalItem2 = $item2->fresh()->getAttributes();
 
         // Submit Cart 2 with SAME Bill No INV-4582 for SAME vendor Green Valley Farms
-        $res2 = $this->actingAs($this->purchaser)->post(route('purchaser.carts.submit'), [
+        $billUrl = route('purchaser.bill', ['cart' => $cart2, 'date' => '2026-08-27']);
+        $res2 = $this->actingAs($this->purchaser)->from($billUrl)->post(route('purchaser.carts.submit'), [
             'business_date' => '2026-08-27',
             'cart_id' => $cart2->id,
             'supplier_id' => $this->supplier->id,
@@ -289,18 +299,21 @@ class PurchaserCartSubmissionIdempotencyTest extends TestCase
             ],
         ]);
 
-        $res2->assertRedirect(route('purchaser.vendors', ['date' => '2026-08-27', 'tab' => 'pending']));
-        $res2->assertSessionHas('success');
+        $res2->assertRedirect($billUrl)->assertSessionHasErrors('bill_number');
 
         // Total PurchaseInvoices for supplier must STILL be 1!
         $this->assertEquals(1, PurchaseInvoice::query()->where('supplier_id', $this->supplier->id)->count());
         $this->assertEquals(1, JournalEntry::query()->where('source_type', PurchaseInvoice::class)->count());
         $this->assertEquals(1, PurchaserCredit::query()->where('purchaser_id', $this->purchaser->id)->count());
 
-        // Cart 2 is linked to the existing invoice
+        // The rejected cart remains available for correction without changing posted records.
         $cart2->refresh();
-        $this->assertEquals('submitted', $cart2->status);
-        $this->assertEquals(PurchaseInvoice::first()->id, $cart2->purchase_invoice_id);
+        $this->assertSame('draft', $cart2->status);
+        $this->assertNull($cart2->purchase_invoice_id);
+        $this->assertSame($originalCart2, $cart2->getAttributes());
+        $this->assertSame($originalItem2, $item2->fresh()->getAttributes());
+        $this->assertSame($originalFinancialRecords, $this->financialRecordsSnapshot());
+        $this->assertSame($cart1->id, PurchaseInvoice::query()->firstOrFail()->purchaser_cart_id);
     }
 
     public function test_same_vendor_and_normalized_case_space_invoice_number_blocks_duplicate_invoice(): void
@@ -320,7 +333,11 @@ class PurchaserCartSubmissionIdempotencyTest extends TestCase
             'items' => [
                 $item1->id => ['unit_price' => 50.00],
             ],
-        ]);
+        ])->assertRedirect()->assertSessionHasNoErrors();
+
+        $originalFinancialRecords = $this->financialRecordsSnapshot();
+        $originalCart2 = $cart2->fresh()->getAttributes();
+        $originalItem2 = $item2->fresh()->getAttributes();
 
         // Cart 2 submitted with lowercase + leading/trailing space " inv-4582 "
         $res2 = $this->actingAs($this->purchaser)->post(route('purchaser.carts.submit'), [
@@ -336,8 +353,13 @@ class PurchaserCartSubmissionIdempotencyTest extends TestCase
             ],
         ]);
 
-        $res2->assertRedirect();
+        $res2->assertRedirect()->assertSessionHasErrors('bill_number');
         $this->assertEquals(1, PurchaseInvoice::query()->where('supplier_id', $this->supplier->id)->count());
+        $this->assertSame('draft', $cart2->fresh()->status);
+        $this->assertNull($cart2->fresh()->purchase_invoice_id);
+        $this->assertSame($originalCart2, $cart2->fresh()->getAttributes());
+        $this->assertSame($originalItem2, $item2->fresh()->getAttributes());
+        $this->assertSame($originalFinancialRecords, $this->financialRecordsSnapshot());
     }
 
     public function test_same_vendor_different_invoice_number_is_allowed(): void
@@ -523,5 +545,14 @@ class PurchaserCartSubmissionIdempotencyTest extends TestCase
 
         // Allowed because previous invoice was cancelled! Active count is 1.
         $this->assertEquals(1, PurchaseInvoice::query()->where('supplier_id', $this->supplier->id)->notCancelled()->count());
+    }
+
+    private function financialRecordsSnapshot(): array
+    {
+        return [
+            'invoices' => PurchaseInvoice::query()->orderBy('id')->get()->map->getAttributes()->all(),
+            'journals' => JournalEntry::query()->orderBy('id')->get()->map->getAttributes()->all(),
+            'credits' => PurchaserCredit::query()->orderBy('id')->get()->map->getAttributes()->all(),
+        ];
     }
 }

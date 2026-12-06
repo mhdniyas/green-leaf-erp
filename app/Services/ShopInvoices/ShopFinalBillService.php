@@ -6,6 +6,7 @@ use App\Enums\ShopInvoice\ShopCreditNoteAccountingMode;
 use App\Enums\ShopInvoice\ShopCreditNoteDirection;
 use App\Enums\ShopInvoice\ShopCreditNoteStatus;
 use App\Models\ShopInvoice;
+use Illuminate\Database\Eloquent\Collection as EloquentCollection;
 use Illuminate\Support\Collection;
 
 /**
@@ -94,7 +95,7 @@ class ShopFinalBillService
      */
     public function calculateMany(iterable $invoices): Collection
     {
-        $collection = $invoices instanceof Collection ? $invoices : collect($invoices);
+        $collection = new EloquentCollection($invoices);
 
         $collection->loadMissing(['creditNotes', 'activeCreditApplications.creditNote']);
 

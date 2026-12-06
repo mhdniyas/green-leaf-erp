@@ -68,7 +68,7 @@ class AutoAdvanceClearPreviewRefreshTest extends TestCase
             'status' => 'approved',
             'bill_status' => 'bill_pending',
             'received_by' => $this->adminUser->id,
-            'received_at' => '2026-08-01',
+            'received_at' => '2026-08-05',
         ]);
         $advItem = GoodsReceivedItem::create([
             'goods_received_id' => $advGrn->id,
@@ -87,7 +87,7 @@ class AutoAdvanceClearPreviewRefreshTest extends TestCase
             'created_by' => $this->adminUser->id,
             'reference' => 'BATCH-ADV-100',
             'received_by' => $this->adminUser->id,
-            'received_at' => '2026-08-01',
+            'received_at' => '2026-08-05',
             'total_kg' => 50.0,
             'cost_per_kg' => 10.0,
             'warehouse_receive_pending' => false,
@@ -142,7 +142,7 @@ class AutoAdvanceClearPreviewRefreshTest extends TestCase
             'received_at' => '2026-08-05',
             'total_kg' => 50.0,
             'cost_per_kg' => 12.0,
-            'warehouse_receive_pending' => false,
+            'warehouse_receive_pending' => true,
         ]);
 
         $planning = app(AutoAdvanceClearPlanningService::class);
@@ -178,7 +178,7 @@ class AutoAdvanceClearPreviewRefreshTest extends TestCase
             'status' => 'approved',
             'bill_status' => 'bill_pending',
             'received_by' => $this->adminUser->id,
-            'received_at' => '2026-08-01',
+            'received_at' => '2026-08-05',
         ]);
         $advItem = GoodsReceivedItem::create([
             'goods_received_id' => $advGrn->id,
@@ -196,7 +196,7 @@ class AutoAdvanceClearPreviewRefreshTest extends TestCase
             'grading_mode' => 'sort_required',
             'created_by' => $this->adminUser->id,
             'reference' => 'BATCH-ADV-200',
-            'received_at' => '2026-08-01',
+            'received_at' => '2026-08-05',
             'total_kg' => 30.0,
             'cost_per_kg' => 10.0,
             'warehouse_receive_pending' => false,

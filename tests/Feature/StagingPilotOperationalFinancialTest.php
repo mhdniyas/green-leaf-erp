@@ -18,6 +18,7 @@ use App\Models\Product;
 use App\Models\PurchaserCart;
 use App\Models\PurchaserCartItem;
 use App\Models\Shop;
+use App\Models\ShopCreditNote;
 use App\Models\ShopInvoice;
 use App\Models\ShopInvoiceItem;
 use App\Models\ShopOrder;
@@ -38,6 +39,7 @@ use App\Services\Purchasing\PurchaserBusinessDayService;
 use App\Services\Purchasing\PurchaserDailyInitialQuery;
 use App\Services\Requisition\MultiGradeOrderGate;
 use App\Services\Requisition\ShopOrderItemSyncService;
+use App\Services\ShopInvoices\ShopCreditNoteService;
 use App\Services\ShopInvoices\ShopInvoiceService;
 use Database\Seeders\Cashbook\LedgerEntryTypeSeeder;
 use Database\Seeders\Cashbook\ShopConfigPresetSeeder;
@@ -48,6 +50,7 @@ use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\ViewErrorBag;
 use Illuminate\Validation\ValidationException;
+use Spatie\Activitylog\Models\Activity;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
 
@@ -767,50 +770,68 @@ final class StagingPilotOperationalFinancialTest extends TestCase
             ->first();
         $this->assertNotNull($tx);
         $this->assertEquals(5650.00, (float) $tx->amount);
+        $originalPosting = $tx->getAttributes();
+        $originalInvoice = $finalizedInvoice->fresh()->getAttributes();
+        $originalItems = $finalizedInvoice->items()->orderBy('id')->get()->map->getAttributes()->all();
+        $originalStock = StockMovement::query()->orderBy('id')->get()->map->getAttributes()->all();
+        $originalHistory = Activity::query()->where('subject_type', ShopInvoice::class)->where('subject_id', $invoice->id)
+            ->orderBy('id')->get()->map->getAttributes()->all();
 
         // Apply a separate authorized post-delivery 2 kg Grade B credit adjustment
-        // Delivered quantity revised from 18 kg down to 16 kg @ ₹25.00
-        $adjustedInvoice = $this->shopInvoiceService->updateItemFinalQuantityAndPrice(
-            $finalizedInvoice,
-            $lineB,
-            16.0,
-            25.00,
-            $this->admin->id,
-            'Authorized 2kg Grade B returned damaged post-delivery'
-        );
+        $creditNoteService = app(ShopCreditNoteService::class);
+        $draft = $creditNoteService->createDraft($finalizedInvoice, [
+            'reason_type' => 'damage_wastage',
+            'inventory_action' => 'none',
+            'notes' => 'Authorized 2kg Grade B financial adjustment post-delivery',
+            'items' => [[
+                'shop_invoice_item_id' => $lineB->id,
+                'product_grade' => 'B',
+                'revised_quantity' => 16,
+            ]],
+        ], $this->admin->id);
+        $approved = $creditNoteService->approve($draft, $this->admin);
 
-        // Confirm invoice payable reconciles to ₹5,600
-        $this->assertEquals(5600.00, (float) $adjustedInvoice->final_total);
-        $this->assertEquals(5600.00, (float) $adjustedInvoice->balance_amount);
+        $this->assertTrue($approved->isApproved());
+        $this->assertSame($originalInvoice, $finalizedInvoice->fresh()->getAttributes());
+        $this->assertSame($originalItems, $finalizedInvoice->items()->orderBy('id')->get()->map->getAttributes()->all());
+        $this->assertSame($originalStock, StockMovement::query()->orderBy('id')->get()->map->getAttributes()->all());
+        $this->assertSame($originalHistory, Activity::query()->where('subject_type', ShopInvoice::class)->where('subject_id', $invoice->id)
+            ->orderBy('id')->get()->map->getAttributes()->all());
+        $bill = $finalizedInvoice->fresh()->finalBill();
+        $this->assertSame(5650.0, $bill->originalInvoiceTotal);
+        $this->assertSame(50.0, $bill->finalizedCreditTotal);
+        $this->assertSame(5600.0, $bill->finalNetPayable);
+        $this->assertSame(5600.0, $bill->remainingBalance);
 
-        // Verify Credit Note summary reflects -₹50.00 difference for Grade B
-        $creditSummary = $adjustedInvoice->creditNoteSummary();
-        $this->assertTrue($creditSummary['has_changes']);
-        $this->assertEquals(-50.00, (float) $creditSummary['net_difference']);
-        $creditRow = $creditSummary['rows']->first();
-        $this->assertSame('B', $creditRow['product_grade']);
-        $this->assertEquals(25.00, (float) $creditRow['rate']);
-        $this->assertEquals(18.0, (float) $creditRow['previous_qty']);
-        $this->assertEquals(16.0, (float) $creditRow['revised_qty']);
-        $this->assertEquals(-50.00, (float) $creditRow['difference']);
+        $creditRow = $approved->items->first();
+        $this->assertSame($lineB->id, $creditRow->shop_invoice_item_id);
+        $this->assertSame('B', $creditRow->product_grade);
+        $this->assertSame(25.0, (float) $creditRow->original_unit_price);
+        $this->assertSame(18.0, (float) $creditRow->original_quantity);
+        $this->assertSame(2.0, (float) $creditRow->adjusted_quantity);
+        $this->assertSame(50.0, (float) $creditRow->line_credit_amount);
+        $this->assertSame(16.0, $creditNoteService->cumulativeAdjustmentsForInvoiceItem($lineB)['active']['effective_quantity']);
+        $this->assertSame(100.0, $creditNoteService->cumulativeAdjustmentsForInvoiceItem($lineA)['active']['effective_quantity']);
+        $this->assertSame(80.0, $creditNoteService->cumulativeAdjustmentsForInvoiceItem($lineC)['active']['effective_quantity']);
 
-        // Confirm cashbook projection transaction in-place updated to ₹5,600
-        $txUpdated = ShopLedgerTransaction::where('reference_type', ShopInvoice::class)
-            ->where('reference_id', $adjustedInvoice->id)
-            ->first();
-        $this->assertNotNull($txUpdated);
-        $this->assertEquals(5600.00, (float) $txUpdated->amount);
+        // Preserve the posted original and record a separate ₹50 credit.
+        $this->assertSame($originalPosting, $tx->fresh()->getAttributes());
+        $creditPosting = ShopLedgerTransaction::query()->where('reference_type', ShopCreditNote::class)
+            ->where('reference_id', $approved->id)->firstOrFail();
+        $this->assertSame('income', $creditPosting->direction);
+        $this->assertSame(50.0, (float) $creditPosting->amount);
+        $this->assertSame(-5600.0, (float) $tx->pl_delta + (float) $creditPosting->pl_delta);
 
         // Confirm NO duplicate transaction was created
         $txCount = ShopLedgerTransaction::where('reference_type', ShopInvoice::class)
-            ->where('reference_id', $adjustedInvoice->id)
+            ->where('reference_id', $finalizedInvoice->id)
             ->count();
         $this->assertSame(1, $txCount);
 
-        // Verify ShopFinancialReportService sums final_total accurately to ₹5,600
+        // The report retains original bill totals; the approved credit is separate.
         $reportService = app(ShopFinancialReportService::class);
         $report = $reportService->generate($this->shopPilot->id, '2026-10-01', '2026-10-31', 'month');
-        $this->assertEquals(5600.00, (float) $report['summary']['gl_bills']);
+        $this->assertEquals(5650.00, (float) $report['summary']['gl_bills']);
     }
 
     /**

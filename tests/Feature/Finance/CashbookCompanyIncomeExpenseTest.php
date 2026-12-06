@@ -106,7 +106,7 @@ class CashbookCompanyIncomeExpenseTest extends TestCase
             ->assertSee('Cashbook')
             ->assertSee('Finance')
             ->assertDontSee('Active Shop Context')
-            ->assertSee('1 shops')
+            ->assertViewHas('shops', fn ($shops): bool => $shops->count() === 1 && $shops->first()->name === 'Main Shop')
             ->assertSee('Income')
             ->assertSee('Expense');
 
@@ -117,7 +117,7 @@ class CashbookCompanyIncomeExpenseTest extends TestCase
             ->assertSee('Cashbook')
             ->assertSee('Finance')
             ->assertDontSee('Active Shop Context')
-            ->assertSee('1 shops')
+            ->assertViewHas('shops', fn ($shops): bool => $shops->count() === 1 && $shops->first()->name === 'Main Shop')
             ->assertSee('Income')
             ->assertSee('Expense');
     }
@@ -234,7 +234,7 @@ class CashbookCompanyIncomeExpenseTest extends TestCase
             ->get(route('admin.cashbook.finance'))
             ->assertOk()
             ->assertSee(route('admin.cashbook.finance.income-expense'))
-            ->assertSee('Company Income &amp; Expense', false);
+            ->assertSeeText('Income & Expense');
     }
 
     public function test_add_income_and_add_expense_buttons_are_visible(): void

@@ -20,6 +20,7 @@ use App\Models\Warehouse;
 use App\Services\Purchasing\AdvanceReceiveReconciliationService;
 use Database\Seeders\RolePermissionSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Laravel\Sanctum\Sanctum;
@@ -612,6 +613,7 @@ class PendingWarehouseAdvanceSourceOfTruthTest extends TestCase
 
     public function test_advances_across_all_dates_28_to_31_aug_are_returned_ordered_newest_first(): void
     {
+        $this->travelTo(Carbon::parse('2026-08-31 12:00:00'));
         Sanctum::actingAs($this->warehouseUser);
 
         // Advances on 28, 29, 30, 31 Aug
@@ -637,11 +639,17 @@ class PendingWarehouseAdvanceSourceOfTruthTest extends TestCase
 
         $countsRes = $this->getJson("/api/v1/purchasing/grns/receive-counts?warehouse_id={$this->warehouseA->id}");
         $countsRes->assertOk();
-        $this->assertEquals(4, $countsRes->json('data.open_advance'));
+        // Count badges are scoped to the selected business date, while the list spans dates.
+        $this->assertEquals(1, $countsRes->json('data.open_advance'));
+        foreach (['2026-08-28', '2026-08-29', '2026-08-30', '2026-08-31'] as $date) {
+            $this->getJson("/api/v1/purchasing/grns/receive-counts?warehouse_id={$this->warehouseA->id}&date={$date}")
+                ->assertOk()->assertJsonPath('data.open_advance', 1);
+        }
     }
 
     public function test_fast_advance_intake_via_api_is_automatically_confirmed_and_appears_immediately(): void
     {
+        $this->travelTo(Carbon::parse('2026-08-31 12:00:00'));
         Sanctum::actingAs($this->warehouseUser);
 
         $payload = [

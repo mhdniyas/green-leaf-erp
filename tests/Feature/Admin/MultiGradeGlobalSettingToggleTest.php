@@ -66,7 +66,11 @@ class MultiGradeGlobalSettingToggleTest extends TestCase
             'name' => 'Ashirwad',
             'code' => 'AV_ASHIRWAD',
             'status' => 'active',
-            'allowed_product_grades' => ['A', 'B', 'C'],
+            'allowed_product_grades' => [
+                'allowed' => ['A', 'B', 'C'],
+                'default' => 'A',
+                'enable_multi_grade_ordering' => true,
+            ],
         ]);
 
         $this->standardShop = Shop::create([
@@ -261,6 +265,27 @@ class MultiGradeGlobalSettingToggleTest extends TestCase
         $this->assertStringContainsString('Grade B', $responseOn->getContent());
         $this->assertStringContainsString('Grade C', $responseOn->getContent());
         $this->assertStringContainsString('item_grades[', $responseOn->getContent());
+
+        $this->ashirwadShop->update([
+            'allowed_product_grades' => [
+                'allowed' => ['A', 'B', 'C'],
+                'default' => 'A',
+                'enable_multi_grade_ordering' => false,
+            ],
+        ]);
+        $this->assertTrue($gate->isFeatureEnabled());
+        $this->assertSame(['A', 'B', 'C'], $gate->allowedGradesForShop($this->ashirwadShop));
+        $responseShopOptOut = $this->actingAs($ashirwadOwner)
+            ->get(route('shop-owner.orders.create'));
+        $responseShopOptOut->assertOk();
+        $this->assertStringNotContainsString('item_grades[', $responseShopOptOut->getContent());
+        $this->ashirwadShop->update([
+            'allowed_product_grades' => [
+                'allowed' => ['A', 'B', 'C'],
+                'default' => 'A',
+                'enable_multi_grade_ordering' => true,
+            ],
+        ]);
 
         // Scenario 3: Global ON -> Standard shop (Grade A only) remains Grade A only
         $this->assertSame(['A'], $gate->allowedGradesForShop($this->standardShop));

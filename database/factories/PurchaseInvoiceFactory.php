@@ -29,7 +29,7 @@ class PurchaseInvoiceFactory extends Factory
             'supplier_id' => Supplier::factory(),
             'invoice_number' => 'INV-'.now()->format('Ymd').'-'.str_pad((string) rand(1, 9999), 4, '0', STR_PAD_LEFT),
             'amount' => $this->faker->randomFloat(2, 100, 10000),
-            'status' => $this->faker->randomElement(InvoiceStatus::cases()),
+            'status' => InvoiceStatus::Pending,
             'notes' => $this->faker->optional()->sentence(),
         ];
     }

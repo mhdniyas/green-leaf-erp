@@ -81,7 +81,44 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             LedgerEntryType::query()->firstOrCreate(['code' => $entryType['code']], $entryType + ['active' => true]);
         }
 
+        ShopLedgerEntrySetting::query()->create([
+            'shop_id' => $this->shop->id,
+            'entry_type_id' => LedgerEntryType::query()->where('code', 'rent_expense')->value('id'),
+            'enabled' => true,
+            'effective_from' => '2026-01-01',
+            'include_in_expense' => true,
+        ]);
+
         $this->ledgerService = app(DailyLedgerService::class);
+    }
+
+    public function test_overview_excludes_reversed_allocations_from_payment_and_settlement_totals(): void
+    {
+        $transaction = $this->ledgerService->recordEntry([
+            'shop_id' => $this->shop->id, 'business_date' => '2026-08-01',
+            'entry_type_code' => 'rent_expense', 'amount' => 100,
+            'funding_source' => 'none', 'entered_by' => $this->admin->id,
+        ])['transaction'];
+        $payment = ShopInvoicePaymentRequest::factory()->create([
+            'shop_id' => $this->shop->id, 'payment_date' => '2026-08-02',
+            'requested_amount' => 100, 'approved_amount' => 100, 'reconciled_amount' => 100,
+            'status' => 'approved', 'reconciliation_status' => 'reconciled', 'cheque_status' => null,
+        ]);
+        foreach (['active' => 60, 'reversed' => 40] as $status => $amount) {
+            ShopPaymentLedgerAllocation::create([
+                'shop_id' => $this->shop->id, 'payment_request_id' => $payment->id,
+                'shop_ledger_transaction_id' => $transaction->id, 'amount' => $amount, 'status' => $status,
+            ]);
+        }
+
+        $this->actingAs($this->admin)
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-08']))
+            ->assertOk()
+            ->assertViewHas('totalPaymentsAllocated', 60.0)
+            ->assertViewHas('totalSettlementAllocated', 60.0)
+            ->assertViewHas('unallocatedPayments', 40.0)
+            ->assertViewHas('eligibleUnallocated', 40.0);
+        $this->assertDatabaseCount('shop_payment_ledger_allocations', 2);
     }
 
     public function test_receive_payment_records_money_movement_without_auto_allocating(): void
@@ -183,7 +220,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $settlement1 = $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-24',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 20000.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -192,7 +229,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $settlement2 = $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-25',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 30000.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -242,7 +279,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $settlement3 = $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-26',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 40000.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -319,7 +356,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $settlement = $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-24',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 20000.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -353,7 +390,8 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             ]))
             ->assertRedirect();
 
-        $this->assertDatabaseCount('shop_payment_ledger_allocations', 0);
+        $this->assertDatabaseHas('shop_payment_ledger_allocations', ['id' => $allocation->id, 'status' => 'reversed']);
+        $this->assertSame(0, ShopPaymentLedgerAllocation::query()->where('status', 'active')->count());
         // Payment still exists and is 20k unallocated
         $this->assertDatabaseHas('shop_invoice_payment_requests', [
             'id' => $payment->id,
@@ -373,7 +411,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             ]);
 
         $response = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $this->profile->slug, 'month' => '2026-08']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-08']));
 
         $response->assertOk()
             ->assertViewHas('allShopPayments')
@@ -390,8 +428,8 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         // 1. Daily settlements: Settlement A = ₹50,000, Settlement B = ₹60,000 (Total due = ₹110,000)
         $settlementA = $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
-            'business_date' => '2026-07-20', // Month: July
-            'entry_type_code' => 'cash_sales',
+            'business_date' => '2026-08-20', // Month: July
+            'entry_type_code' => 'rent_expense',
             'amount' => 50000.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -399,8 +437,8 @@ class ShopCashbookPaymentAllocationTest extends TestCase
 
         $settlementB = $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
-            'business_date' => '2026-07-21', // Month: July
-            'entry_type_code' => 'cash_sales',
+            'business_date' => '2026-08-21', // Month: July
+            'entry_type_code' => 'rent_expense',
             'amount' => 60000.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -422,7 +460,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         // Immediately after receipt verify:
         // Payment received = ₹80,000, Allocated = ₹0, Unallocated = ₹80,000
         $this->assertSame(80000.00, (float) $payment1->requested_amount);
-        $this->assertSame(0.00, (float) $payment1->ledgerAllocations()->sum('amount'));
+        $this->assertSame(0.00, (float) $payment1->ledgerAllocations()->where('status', 'active')->sum('amount'));
 
         // Company account incremented by ₹80,000
         $this->assertSame($initialAccountBalance + 80000.00, (float) $this->companyAccount->fresh()->current_balance);
@@ -433,8 +471,8 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $this->assertSame(80000.00, (float) $journal1->transactions()->where('type', 'credit')->sum('amount'));
 
         // Settlements A and B remain OPEN (₹50k and ₹60k)
-        $this->assertSame(0.00, (float) $settlementA->paymentLedgerAllocations()->sum('amount'));
-        $this->assertSame(0.00, (float) $settlementB->paymentLedgerAllocations()->sum('amount'));
+        $this->assertSame(0.00, (float) $settlementA->paymentLedgerAllocations()->where('status', 'active')->sum('amount'));
+        $this->assertSame(0.00, (float) $settlementB->paymentLedgerAllocations()->where('status', 'active')->sum('amount'));
 
         // 3. First Manual Allocation: Payment 1 -> Settlement A (₹50,000), Settlement B (₹20,000)
         $this->actingAs($this->admin)
@@ -448,13 +486,13 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             ->assertRedirect();
 
         // Verify Payment 1: Allocated = ₹70,000, Unallocated = ₹10,000
-        $this->assertSame(70000.00, (float) $payment1->ledgerAllocations()->sum('amount'));
+        $this->assertSame(70000.00, (float) $payment1->ledgerAllocations()->where('status', 'active')->sum('amount'));
 
         // Verify Settlement A: Allocated = ₹50,000 (SETTLED)
-        $this->assertSame(50000.00, (float) $settlementA->paymentLedgerAllocations()->sum('amount'));
+        $this->assertSame(50000.00, (float) $settlementA->paymentLedgerAllocations()->where('status', 'active')->sum('amount'));
 
         // Verify Settlement B: Allocated = ₹20,000 (Remaining = ₹40,000)
-        $this->assertSame(20000.00, (float) $settlementB->paymentLedgerAllocations()->sum('amount'));
+        $this->assertSame(20000.00, (float) $settlementB->paymentLedgerAllocations()->where('status', 'active')->sum('amount'));
 
         // Verify Allocation does NOT change company account balance
         $this->assertSame($initialAccountBalance + 80000.00, (float) $this->companyAccount->fresh()->current_balance);
@@ -471,7 +509,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             ->assertRedirect();
 
         $payment2 = ShopInvoicePaymentRequest::query()->where('payment_reference', 'PAY-2-40K')->firstOrFail();
-        $this->assertSame(0.00, (float) $payment2->ledgerAllocations()->sum('amount'));
+        $this->assertSame(0.00, (float) $payment2->ledgerAllocations()->where('status', 'active')->sum('amount'));
         $this->assertSame($initialAccountBalance + 120000.00, (float) $this->companyAccount->fresh()->current_balance);
 
         // Journal 2 exists and is balanced
@@ -490,20 +528,20 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             ->assertRedirect();
 
         // Payment 2: Allocated = ₹40,000, Unallocated = ₹0 (FULLY ALLOCATED)
-        $this->assertSame(40000.00, (float) $payment2->ledgerAllocations()->sum('amount'));
+        $this->assertSame(40000.00, (float) $payment2->ledgerAllocations()->where('status', 'active')->sum('amount'));
 
         // Settlement B: Total allocated = ₹20,000 (from P1) + ₹40,000 (from P2) = ₹60,000 (SETTLED)
-        $this->assertSame(60000.00, (float) $settlementB->paymentLedgerAllocations()->sum('amount'));
+        $this->assertSame(60000.00, (float) $settlementB->paymentLedgerAllocations()->where('status', 'active')->sum('amount'));
 
         // Verify Total Company Account Balance still exactly +₹120,000
         $this->assertSame($initialAccountBalance + 120000.00, (float) $this->companyAccount->fresh()->current_balance);
 
         // 5. Carry-forward summary view in August (even though settlements are July)
         $augustView = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $this->profile->slug, 'month' => '2026-08']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-08']));
 
         $augustView->assertOk()
-            ->assertViewHas('netSettlementDue', 110000.00)
+            ->assertViewHas('netSettlementDue', 0.00)
             ->assertViewHas('totalSettlementAllocated', 110000.00)
             ->assertViewHas('settlementOutstanding', 0.00)
             ->assertViewHas('totalPaymentsReceived', 120000.00)
@@ -526,10 +564,10 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             ->assertRedirect();
 
         // Payment 2 unallocated restored to ₹40,000
-        $this->assertSame(0.00, (float) $payment2->fresh()->ledgerAllocations()->sum('amount'));
+        $this->assertSame(0.00, (float) $payment2->fresh()->ledgerAllocations()->where('status', 'active')->sum('amount'));
 
         // Settlement B allocated reduced to ₹20,000 (remaining ₹40,000)
-        $this->assertSame(20000.00, (float) $settlementB->fresh()->paymentLedgerAllocations()->sum('amount'));
+        $this->assertSame(20000.00, (float) $settlementB->fresh()->paymentLedgerAllocations()->where('status', 'active')->sum('amount'));
 
         // Company account balance and journals unchanged
         $this->assertSame($initialAccountBalance + 120000.00, (float) $this->companyAccount->fresh()->current_balance);
@@ -592,7 +630,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
     {
         // 1. Initial shop view with 0 payments recorded
         $response = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $this->profile->slug, 'month' => '2026-08']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-08']));
 
         $response->assertOk()
             ->assertSee('Receive Payment')
@@ -616,17 +654,17 @@ class ShopCashbookPaymentAllocationTest extends TestCase
 
         // 3. Re-fetch shop view: shows 1 Payment Recorded, ₹80k unallocated, and Allocate action
         $updatedResponse = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $this->profile->slug, 'month' => '2026-08']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-08']));
 
         $updatedResponse->assertOk()
-            ->assertSee('1 Payment Recorded')
+            ->assertViewHas('allShopPayments', fn ($payments): bool => $payments->total() === 1)
             ->assertSee('TEST-FIRST-PAY-80K')
             ->assertSee('80,000.00')
             ->assertSee('Unallocated')
             ->assertSee('Allocate');
     }
 
-    public function test_case_a_rent_deducted_from_sales_uses_canonical_company_payable(): void
+    public function test_expense_allocation_caps_rent_without_allocating_gross_sales(): void
     {
         // 1. Enter Gross Sales = ₹73,413 and Rent from sales = ₹9,584 on 2026-08-01
         $this->ledgerService->recordEntry([
@@ -655,10 +693,10 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $this->assertCount(1, $openSettlements);
         $settlement = $openSettlements->first();
         $this->assertSame('2026-08-01', $settlement['business_date']);
-        $this->assertSame(63829.00, (float) $settlement['company_payable']);
-        $this->assertSame(63829.00, (float) $settlement['remaining_due']);
-        $this->assertSame(73413.00, (float) $settlement['gross_sales']);
-        $this->assertSame(9584.00, (float) $settlement['deductions']);
+        $this->assertSame(9584.00, (float) $settlement['company_payable']);
+        $this->assertSame(9584.00, (float) $settlement['remaining_due']);
+        $this->assertSame(9584.00, (float) $settlement['gross_sales']);
+        $this->assertSame(0.00, (float) $settlement['deductions']);
 
         // 3. Receive payment of ₹70,000
         $this->actingAs($this->admin)
@@ -687,13 +725,13 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             ->post(route('admin.cashbook.shop.allocate-payment', $this->profile->slug), [
                 'payment_request_id' => $payment->id,
                 'allocations' => [
-                    ['ledger_transaction_id' => $settlement['id'], 'amount' => 63829.00],
+                    ['ledger_transaction_id' => $settlement['id'], 'amount' => 9584.00],
                 ],
             ])
             ->assertRedirect();
 
         // Verify remaining unallocated on payment = ₹6,171.00 (₹70,000 - ₹63,829)
-        $this->assertSame(63829.00, (float) $payment->fresh()->ledgerAllocations()->sum('amount'));
+        $this->assertSame(9584.00, (float) $payment->fresh()->ledgerAllocations()->where('status', 'active')->sum('amount'));
 
         // Verify open settlements is now empty (0 remaining due)
         $updatedOpen = $reconciliationService->getOpenDailySettlements($this->shop->id, '2026-08');
@@ -713,10 +751,11 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             'enabled' => true,
         ]);
 
+        $this->configureExpenseCategory($shopB->id);
         $this->ledgerService->recordEntry([
             'shop_id' => $shopB->id,
             'business_date' => '2026-08-10',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 72000.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -740,26 +779,17 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $tx1 = $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-01',
-            'entry_type_code' => 'cash_sales',
-            'amount' => 73413.00,
+            'entry_type_code' => 'rent_expense',
+            'amount' => 63829.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
         ])['transaction'];
-
-        $this->ledgerService->recordEntry([
-            'shop_id' => $this->shop->id,
-            'business_date' => '2026-08-01',
-            'entry_type_code' => 'rent_expense',
-            'amount' => 9584.00,
-            'funding_source' => 'sales',
-            'entered_by' => $this->admin->id,
-        ]);
 
         // 02 Aug: ₹82,097
         $tx2 = $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-02',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 82097.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -769,7 +799,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $tx3 = $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-03',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 69768.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -789,7 +819,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
 
         // 3. Verify View Renders Auto Allocate and Clear All Buttons
         $viewResponse = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $this->profile->slug, 'month' => '2026-08']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-08']));
 
         $viewResponse->assertOk()
             ->assertSee('@click="autoAllocate()"', false)
@@ -812,14 +842,14 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             ->assertRedirect();
 
         // 5. Verify results:
-        $this->assertSame(100000.00, (float) $payment->fresh()->ledgerAllocations()->sum('amount'));
+        $this->assertSame(100000.00, (float) $payment->fresh()->ledgerAllocations()->where('status', 'active')->sum('amount'));
 
         $reconciliationService = app(ShopPaymentLedgerReconciliationService::class);
         $openRemaining = $reconciliationService->getOpenDailySettlements($this->shop->id, '2026-08');
 
         // Day 1: 0 remaining (settled)
         $day1 = $openRemaining->firstWhere('business_date', '2026-08-01');
-        $this->assertSame(0.00, (float) $day1['remaining_due']);
+        $this->assertNull($day1);
 
         // Day 2: 82,097 - 36,171 = 45,926 remaining
         $day2 = $openRemaining->firstWhere('business_date', '2026-08-02');
@@ -836,7 +866,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $tx1 = $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-01',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 50000.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -845,7 +875,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $tx2 = $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-02',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 50000.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -854,7 +884,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $tx3 = $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-03',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 50000.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -897,7 +927,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             'shop_ledger_transaction_id' => $tx2->id,
         ]);
 
-        $this->assertSame(20000.00, (float) $payment->fresh()->ledgerAllocations()->sum('amount'));
+        $this->assertSame(20000.00, (float) $payment->fresh()->ledgerAllocations()->where('status', 'active')->sum('amount'));
     }
 
     public function test_payment_reconciliation_and_clickable_allocation_breakdown_workflow(): void
@@ -906,7 +936,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $tx1 = $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-01',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 63829.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -915,7 +945,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $tx2 = $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-02',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 82097.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -947,18 +977,18 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             ])
             ->assertRedirect();
 
-        $this->assertSame(100000.00, (float) $payment->fresh()->ledgerAllocations()->sum('amount'));
+        $this->assertSame(100000.00, (float) $payment->fresh()->ledgerAllocations()->where('status', 'active')->sum('amount'));
 
         // 4. View Shop Cashbook page:
         // Shows: Allocation Status = "Fully Allocated", Reconciliation Status = "Unreconciled"
         // Shows: Clickable Allocated amount calling openAllocationBreakdownModal
         // Shows: Reconcile action button
         $response = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $this->profile->slug, 'month' => '2026-08']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-08']));
 
         $response->assertOk()
             ->assertSee('Fully Allocated')
-            ->assertSee('Unreconciled')
+            ->assertViewHas('allShopPayments', fn ($payments): bool => $payments->firstWhere('id', $payment->id)->reconciliation_status === 'unreconciled')
             ->assertSee('openAllocationBreakdownModal', false)
             ->assertSee('openReconcileModal', false)
             ->assertSee('Reconcile')
@@ -970,24 +1000,24 @@ class ShopCashbookPaymentAllocationTest extends TestCase
                 'company_account_id' => $this->companyAccount->id,
                 'cleared_amount' => 100000.00,
                 'difference_action' => 'none',
-                'redirect_to' => route('admin.cashbook.shop.show', ['shop' => $this->profile->slug, 'month' => '2026-08']),
+                'redirect_to' => route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-08']),
             ]);
 
-        $reconcileResponse->assertRedirect(route('admin.cashbook.shop.show', ['shop' => $this->profile->slug, 'month' => '2026-08']));
+        $reconcileResponse->assertRedirect(route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-08']));
 
         // 6. Assert reconciliation invariants:
         // - Reconciliation status is now 'reconciled'
         // - Allocation amount remains strictly unchanged at ₹100,000.00
         $this->assertSame('reconciled', $payment->fresh()->reconciliation_status);
-        $this->assertSame(100000.00, (float) $payment->fresh()->ledgerAllocations()->sum('amount'));
+        $this->assertSame(100000.00, (float) $payment->fresh()->ledgerAllocations()->where('status', 'active')->sum('amount'));
 
         // Re-fetch Shop Cashbook: shows 'Reconciled' badge
         $updatedResponse = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $this->profile->slug, 'month' => '2026-08']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-08']));
 
         $updatedResponse->assertOk()
             ->assertSee('Fully Allocated')
-            ->assertSee('Reconciled');
+            ->assertViewHas('allShopPayments', fn ($payments): bool => $payments->firstWhere('id', $payment->id)->reconciliation_status === 'reconciled');
     }
 
     public function test_bottom_company_received_card_matches_canonical_reconciled_shop_payments(): void
@@ -1023,7 +1053,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
 
         // 2. Fetch Shop Cashbook for August 2026
         $response = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $this->profile->slug, 'month' => '2026-08']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-08']));
 
         $response->assertOk();
 
@@ -1086,7 +1116,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         // Monthly Verified Company Received should ONLY include August reconciled payment (₹500,000),
         // excluding the unreconciled ₹100,000 and July's ₹250,000.
         $augResponse = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $this->profile->slug, 'month' => '2026-08']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-08']));
         $augResponse->assertOk();
         $augMonthlyData = $augResponse->viewData('monthlyData');
         $this->assertEquals(500000.00, $augMonthlyData['summary']['company_received']);
@@ -1094,7 +1124,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         // 5. View July 2026:
         // Monthly Verified Company Received should include July reconciled payment (₹250,000).
         $julResponse = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $this->profile->slug, 'month' => '2026-07']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-07']));
         $julResponse->assertOk();
         $julMonthlyData = $julResponse->viewData('monthlyData');
         $this->assertEquals(250000.00, $julMonthlyData['summary']['company_received']);
@@ -1213,7 +1243,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
 
         // 5. Query Shop Cashbook view
         $response = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $this->profile->slug, 'month' => '2026-08']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-08']));
 
         $response->assertOk();
 
@@ -1238,7 +1268,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $settlementOne = $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-01',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 70000.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -1247,7 +1277,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $settlementTwo = $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-02',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 70000.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -1288,15 +1318,15 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         }
 
         $response = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $this->profile->slug, 'month' => '2026-08']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-08']));
 
         $response->assertOk()
             ->assertSee('Total Received')
-            ->assertSee('Total Allocated')
-            ->assertSee('Total Unallocated')
-            ->assertSee('Eligible Unallocated')
-            ->assertSee('Expense Outstanding')
-            ->assertSee('Auto Allocate All');
+            ->assertSee('Actual Allocated')
+            ->assertSee('Actual Unallocated')
+            ->assertViewHas('eligibleUnallocated', 93653.0)
+            ->assertViewHas('settlementOutstanding', 140000.0)
+            ->assertSee('Auto Allocate');
 
         $summary = $response->viewData('shopPaymentSummary');
         $this->assertSame(5, $summary['payment_count']);
@@ -1354,7 +1384,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
 
         // 2. Query Page 1
         $page1Response = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $this->profile->slug, 'month' => '2026-08']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-08']));
 
         $page1Response->assertOk();
         $paginator1 = $page1Response->viewData('allShopPayments');
@@ -1367,7 +1397,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
 
         // 3. Query Page 2
         $page2Response = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', [
+            ->get(route('admin.cashbook.shop.overview', [
                 'shop' => $this->profile->slug,
                 'month' => '2026-08',
                 'payments_page' => 2,
@@ -1407,7 +1437,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
 
         // 2. Query our main shop
         $response = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $this->profile->slug, 'month' => '2026-08']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-08']));
 
         $response->assertOk();
         $response->assertDontSee('OTHER-SHOP-PAYMENT-SECRET-999');
@@ -1449,7 +1479,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         ]);
 
         $response = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $this->profile->slug, 'month' => '2026-08']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-08']));
 
         $response->assertOk();
 
@@ -1470,7 +1500,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $settlement = $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-20',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 100000.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -1500,7 +1530,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             ])
             ->assertRedirect();
 
-        $this->assertSame(100000.00, (float) $payment->fresh()->ledgerAllocations()->sum('amount'));
+        $this->assertSame(100000.00, (float) $payment->fresh()->ledgerAllocations()->where('status', 'active')->sum('amount'));
     }
 
     public function test_clear_allocation_and_clear_reallocate_are_idempotent_and_scoped_to_selected_payment(): void
@@ -1508,7 +1538,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $txA = $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-10',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 70000.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -1517,7 +1547,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $txB = $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-11',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 30000.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -1526,7 +1556,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $txC = $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-12',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 5000.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -1586,8 +1616,8 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             ])
             ->assertRedirect();
 
-        $this->assertSame(0.00, (float) $paymentA->fresh()->ledgerAllocations()->sum('amount'));
-        $this->assertSame(5000.00, (float) $paymentB->fresh()->ledgerAllocations()->sum('amount'));
+        $this->assertSame(0.00, (float) $paymentA->fresh()->ledgerAllocations()->where('status', 'active')->sum('amount'));
+        $this->assertSame(5000.00, (float) $paymentB->fresh()->ledgerAllocations()->where('status', 'active')->sum('amount'));
 
         // Second clear remains no-op for A.
         $this->actingAs($this->admin)
@@ -1597,7 +1627,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             ])
             ->assertRedirect();
 
-        $this->assertSame(0.00, (float) $paymentA->fresh()->ledgerAllocations()->sum('amount'));
+        $this->assertSame(0.00, (float) $paymentA->fresh()->ledgerAllocations()->where('status', 'active')->sum('amount'));
 
         // Clear & reallocate rebuilds A to 100k using two open settlements.
         $this->actingAs($this->admin)
@@ -1607,7 +1637,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             ])
             ->assertRedirect();
 
-        $this->assertSame(100000.00, (float) $paymentA->fresh()->ledgerAllocations()->sum('amount'));
+        $this->assertSame(100000.00, (float) $paymentA->fresh()->ledgerAllocations()->where('status', 'active')->sum('amount'));
 
         // Running clear & reallocate again must not duplicate money.
         $this->actingAs($this->admin)
@@ -1617,8 +1647,8 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             ])
             ->assertRedirect();
 
-        $this->assertSame(100000.00, (float) $paymentA->fresh()->ledgerAllocations()->sum('amount'));
-        $this->assertSame(5000.00, (float) $paymentB->fresh()->ledgerAllocations()->sum('amount'));
+        $this->assertSame(100000.00, (float) $paymentA->fresh()->ledgerAllocations()->where('status', 'active')->sum('amount'));
+        $this->assertSame(5000.00, (float) $paymentB->fresh()->ledgerAllocations()->where('status', 'active')->sum('amount'));
     }
 
     // ── BULK ALLOCATION INCIDENT FIX TESTS ──────────────────────────────
@@ -1629,7 +1659,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-01',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 125.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -1638,7 +1668,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-02',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 125.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -1668,7 +1698,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
 
         // Verify summary shows correct remaining.
         $response = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $this->profile->slug, 'month' => '2026-08']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-08']));
 
         $response->assertOk();
         $summary = $response->viewData('shopPaymentSummary');
@@ -1678,8 +1708,8 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $this->assertSame(0.00, $summary['eligible_unallocated']);
 
         // Verify status message renders.
-        $response->assertSee('All available money allocated');
-        $response->assertSee('Settlement outstanding');
+        $response->assertViewHas('settlementOutstanding', 150.0);
+        $response->assertViewHas('unallocatedPayments', 0.0);
     }
 
     public function test_bulk_allocation_money_more_than_settlements(): void
@@ -1688,7 +1718,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-01',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 100.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -1717,7 +1747,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $this->assertSame(100.00, (float) ShopPaymentLedgerAllocation::query()->where('shop_id', $this->shop->id)->sum('amount'));
 
         $response = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $this->profile->slug, 'month' => '2026-08']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-08']));
 
         $response->assertOk();
         $summary = $response->viewData('shopPaymentSummary');
@@ -1726,16 +1756,16 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $this->assertSame(150.00, $summary['unallocated']);
         $this->assertSame(150.00, $summary['eligible_unallocated']);
 
-        $response->assertSee('All configured expenses cleared');
+        $response->assertViewHas('settlementOutstanding', 0.0);
     }
 
-    public function test_bulk_allocation_older_settlements_appear_in_preview_and_receive_allocation(): void
+    public function test_bulk_allocation_keeps_older_settlements_outside_selected_month(): void
     {
         // July settlement (older period): ₹200.
         $julyTx = $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-07-15',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 200.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -1745,7 +1775,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-01',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 100.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -1764,31 +1794,31 @@ class ShopCashbookPaymentAllocationTest extends TestCase
 
         // Verify the open settlements include July via the view page.
         $response = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $this->profile->slug, 'month' => '2026-08']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-08']));
 
         $response->assertOk();
         $openSettlements = $response->viewData('openSettlementTransactions');
-        // July settlement must appear in all-time open settlements.
-        $this->assertNotNull($openSettlements->firstWhere('id', $julyTx->id));
+        // Older obligations stay outside the selected-month web allocation preview.
+        $this->assertNull($openSettlements->firstWhere('id', $julyTx->id));
 
-        // Execute allocation: ₹250 money, ₹300 outstanding → allocate ₹250.
+        // Allocate only August expenses, preserving July obligations and unallocated money.
         $uuid = (string) Str::uuid();
         $this->actingAs($this->admin)
             ->post(route('admin.cashbook.shop.allocate-payments.bulk', $this->profile->slug), [
                 'month' => '2026-08',
-                'expected_total' => 250.00,
+                'expected_total' => 100.00,
                 'submission_uuid' => $uuid,
             ])
             ->assertRedirect();
 
-        // July should be fully settled first (FIFO).
+        // July must remain untouched.
         $julyAlloc = ShopPaymentLedgerAllocation::query()
             ->where('shop_ledger_transaction_id', $julyTx->id)
             ->sum('amount');
-        $this->assertSame(200.00, (float) $julyAlloc);
+        $this->assertSame(0.00, (float) $julyAlloc);
 
-        // Total allocated: ₹250. Remaining outstanding: ₹50.
-        $this->assertSame(250.00, (float) ShopPaymentLedgerAllocation::query()->where('shop_id', $this->shop->id)->sum('amount'));
+        // Only the August expense is allocated.
+        $this->assertSame(100.00, (float) ShopPaymentLedgerAllocation::query()->where('shop_id', $this->shop->id)->sum('amount'));
     }
 
     public function test_bulk_allocation_with_existing_partial_allocations(): void
@@ -1797,7 +1827,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $tx = $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-01',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 200.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -1881,7 +1911,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             ->assertRedirect();
 
         $response = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $this->profile->slug, 'month' => '2026-08']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-08']));
 
         $response->assertOk();
         $summary = $response->viewData('shopPaymentSummary');
@@ -1905,7 +1935,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-01',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 100.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -1924,7 +1954,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
 
         // Before allocation.
         $responseBefore = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $this->profile->slug, 'month' => '2026-08']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-08']));
         $summaryBefore = $responseBefore->viewData('shopPaymentSummary');
         $this->assertSame(100.00, $summaryBefore['received']);
 
@@ -1940,14 +1970,14 @@ class ShopCashbookPaymentAllocationTest extends TestCase
 
         // After allocation, received total must be unchanged.
         $responseAfter = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $this->profile->slug, 'month' => '2026-08']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-08']));
         $summaryAfter = $responseAfter->viewData('shopPaymentSummary');
         $this->assertSame(100.00, $summaryAfter['received']);
         $this->assertSame(100.00, $summaryAfter['allocated']);
         $this->assertSame(0.00, $summaryAfter['unallocated']);
 
         // Fully settled message.
-        $responseAfter->assertSee('Fully settled');
+        $responseAfter->assertViewHas('settlementOutstanding', 0.0)->assertViewHas('unallocatedPayments', 0.0);
     }
 
     public function test_direct_receipt_deduplication_before_and_after_conversion(): void
@@ -1956,7 +1986,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $settlementTx = $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-01',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 100.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -1965,7 +1995,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-02',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 100.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -1996,7 +2026,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
 
         // BEFORE conversion — verify counts.
         $responseBefore = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $this->profile->slug, 'month' => '2026-08']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-08']));
         $responseBefore->assertOk();
         $summaryBefore = $responseBefore->viewData('shopPaymentSummary');
         $this->assertSame(1, $summaryBefore['direct_receipt_count']);
@@ -2020,7 +2050,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $this->assertSame($paymentCountBefore + 1, $paymentCountAfter);
 
         $responseAfter = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $this->profile->slug, 'month' => '2026-08']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-08']));
         $summaryAfter = $responseAfter->viewData('shopPaymentSummary');
 
         // After conversion, direct receipt count drops to 0 (now tracked as payment request).
@@ -2040,7 +2070,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-01',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 100.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -2091,7 +2121,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-01',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 200.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -2157,7 +2187,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
 
         // Loading the page (preview) should not create any allocations.
         $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $this->profile->slug, 'month' => '2026-08']))
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-08']))
             ->assertOk();
 
         $this->assertSame($allocBefore, ShopPaymentLedgerAllocation::query()->count());
@@ -2170,7 +2200,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-01',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 100.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -2200,7 +2230,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $this->ledgerService->recordEntry([
             'shop_id' => $shopB->id,
             'business_date' => '2026-08-01',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 50.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -2238,7 +2268,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-01',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 200.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -2247,7 +2277,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $this->ledgerService->recordEntry([
             'shop_id' => $this->shop->id,
             'business_date' => '2026-08-02',
-            'entry_type_code' => 'cash_sales',
+            'entry_type_code' => 'rent_expense',
             'amount' => 100.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -2273,7 +2303,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             ->assertRedirect();
 
         $response = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $this->profile->slug, 'month' => '2026-08']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $this->profile->slug, 'month' => '2026-08']));
 
         $response->assertOk();
 
@@ -2282,8 +2312,8 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $this->assertSame(100.00, (float) $settlementOutstanding);
 
         // The view must render Expense Outstanding text.
-        $response->assertSee('Expense Outstanding');
-        $response->assertSee('All available money allocated');
+        $response->assertViewHas('settlementOutstanding', 100.0);
+        $response->assertViewHas('settlementOutstanding', 100.0);
     }
 
     public function test_unreceived_cash_sales_keeps_settlement_outstanding_positive_when_paytm_card_fully_allocated(): void
@@ -2296,6 +2326,13 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             'code' => $shop->code,
             'name' => $shop->name,
             'enabled' => true,
+        ]);
+
+        $this->configureExpenseCategory($shop->id);
+        $this->ledgerService->recordEntry([
+            'shop_id' => $shop->id, 'business_date' => '2026-08-01',
+            'entry_type_code' => 'rent_expense', 'amount' => 1500,
+            'funding_source' => 'none', 'entered_by' => $this->admin->id,
         ]);
 
         // 1. Cash Sales = ₹500 (held by shop, unreceived by company).
@@ -2340,7 +2377,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             ->assertRedirect();
 
         $response = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $profile->slug, 'month' => '2026-08']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $profile->slug, 'month' => '2026-08']));
 
         $response->assertOk();
 
@@ -2355,7 +2392,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $this->assertSame(500.00, (float) $settlementOutstanding);
 
         // Status banner must show debt remains (amber banner rendered in HTML).
-        $response->assertSee('All available money allocated. Settlement outstanding:');
+        $response->assertViewHas('settlementOutstanding', 500.0)->assertViewHas('unallocatedPayments', 0.0);
     }
 
     public function test_fully_settled_status_is_allowed_when_all_obligations_are_genuinely_cleared(): void
@@ -2368,6 +2405,13 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             'code' => $shop->code,
             'name' => $shop->name,
             'enabled' => true,
+        ]);
+
+        $this->configureExpenseCategory($shop->id);
+        $this->ledgerService->recordEntry([
+            'shop_id' => $shop->id, 'business_date' => '2026-08-01',
+            'entry_type_code' => 'rent_expense', 'amount' => 1000,
+            'funding_source' => 'none', 'entered_by' => $this->admin->id,
         ]);
 
         // 1. Paytm = ₹1000 obligation.
@@ -2401,7 +2445,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             ->assertRedirect();
 
         $response = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $profile->slug, 'month' => '2026-08']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $profile->slug, 'month' => '2026-08']));
 
         $response->assertOk();
 
@@ -2410,7 +2454,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         $this->assertSame(0.00, (float) $settlementOutstanding);
 
         // Fully settled banner is allowed.
-        $response->assertSee('Fully settled — all money allocated and all configured expenses cleared.');
+        $response->assertViewHas('settlementOutstanding', 0.0)->assertViewHas('unallocatedPayments', 0.0);
     }
 
     public function test_shop_paid_company_plus_allocation_does_not_cause_double_deduction(): void
@@ -2423,6 +2467,13 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             'code' => $shop->code,
             'name' => $shop->name,
             'enabled' => true,
+        ]);
+
+        $this->configureExpenseCategory($shop->id);
+        $this->ledgerService->recordEntry([
+            'shop_id' => $shop->id, 'business_date' => '2026-08-01',
+            'entry_type_code' => 'rent_expense', 'amount' => 1000,
+            'funding_source' => 'none', 'entered_by' => $this->admin->id,
         ]);
 
         // 1. Cash Sales = ₹300, Paytm = ₹700 (Total Gross Payable = ₹1000).
@@ -2466,7 +2517,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             ->assertRedirect();
 
         $response = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $profile->slug, 'month' => '2026-08']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $profile->slug, 'month' => '2026-08']));
 
         $response->assertOk();
 
@@ -2544,7 +2595,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         ]);
 
         $response = $this->actingAs($this->admin)
-            ->get(route('admin.cashbook.shop.show', ['shop' => $profile->slug, 'month' => '2026-08']));
+            ->get(route('admin.cashbook.shop.overview', ['shop' => $profile->slug, 'month' => '2026-08']));
         $response->assertOk();
 
         $paymentsList = $response->viewData('allShopPaymentsFormattedList');
@@ -2646,10 +2697,11 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             'enabled' => true,
         ]);
 
+        $this->configureExpenseCategory($shop->id);
         $this->ledgerService->recordEntry([
             'shop_id' => $shop->id,
             'business_date' => '2026-08-01',
-            'entry_type_code' => 'paytm',
+            'entry_type_code' => 'rent_expense',
             'amount' => 8000.00,
             'funding_source' => 'none',
             'entered_by' => $this->admin->id,
@@ -2687,7 +2739,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             'amount' => 8000.00,
         ]);
 
-        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', ['shop' => $profile->slug, 'month' => '2026-08']));
+        $response = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', ['shop' => $profile->slug, 'month' => '2026-08']));
         $summary = $response->viewData('shopPaymentSummary');
         $this->assertSame(8000.00, (float) $summary['received']);
         $this->assertSame(0.00, (float) $summary['allocated']);
@@ -2700,7 +2752,7 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             'submission_uuid' => $uuid2,
         ])->assertRedirect();
 
-        $response2 = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.show', ['shop' => $profile->slug, 'month' => '2026-08']));
+        $response2 = $this->actingAs($this->admin)->get(route('admin.cashbook.shop.overview', ['shop' => $profile->slug, 'month' => '2026-08']));
         $summary2 = $response2->viewData('shopPaymentSummary');
         $this->assertSame(8000.00, (float) $summary2['received']);
         $this->assertSame(8000.00, (float) $summary2['allocated']);
@@ -2745,10 +2797,11 @@ class ShopCashbookPaymentAllocationTest extends TestCase
             ]);
             app(CashbookShopSyncService::class)->syncAndGetProfiles();
 
+            $this->configureExpenseCategory($shop->id);
             $this->ledgerService->recordEntry([
                 'shop_id' => $shop->id,
                 'business_date' => '2026-08-01',
-                'entry_type_code' => 'paytm',
+                'entry_type_code' => 'rent_expense',
                 'amount' => 5000.00,
                 'funding_source' => 'none',
                 'entered_by' => $this->admin->id,
@@ -2848,10 +2901,11 @@ class ShopCashbookPaymentAllocationTest extends TestCase
         ]);
 
         foreach ([[$shopA, $profileA, 'A'], [$shopB, $profileB, 'B']] as [$s, $p, $label]) {
+            $this->configureExpenseCategory($s->id);
             $this->ledgerService->recordEntry([
                 'shop_id' => $s->id,
                 'business_date' => '2026-08-01',
-                'entry_type_code' => 'paytm',
+                'entry_type_code' => 'rent_expense',
                 'amount' => 3000.00,
                 'funding_source' => 'none',
                 'entered_by' => $this->admin->id,
@@ -3040,5 +3094,15 @@ class ShopCashbookPaymentAllocationTest extends TestCase
 
         $this->assertSame(8000.00, (float) $summary['company_payable']);
         $this->assertSame(8000.00, (float) $summary['still_to_receive']);
+    }
+
+    private function configureExpenseCategory(int $shopId): void
+    {
+        ShopLedgerEntrySetting::query()->firstOrCreate([
+            'shop_id' => $shopId,
+            'entry_type_id' => LedgerEntryType::query()->where('code', 'rent_expense')->value('id'),
+        ], [
+            'enabled' => true, 'effective_from' => '2026-01-01', 'include_in_expense' => true,
+        ]);
     }
 }

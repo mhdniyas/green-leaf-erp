@@ -15,6 +15,7 @@ use App\Models\ShopOrderItem;
 use App\Models\ShopPriceGroup;
 use App\Models\User;
 use App\Services\Purchasing\PurchaserBusinessDayService;
+use App\Services\ShopInvoices\ShopCreditNoteService;
 use App\Services\ShopInvoices\ShopInvoiceService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Spatie\Permission\Models\Role;
@@ -55,6 +56,7 @@ class ShopQuantityStateWorkflowTest extends TestCase
             ->post(route('warehouse.loadout.move-to-partial-delivery', $order->fresh()))
             ->assertRedirect();
 
+        $originalInvoiceItem = $order->fresh('invoice.items')->invoice->items->firstWhere('product_id', $item->product_id)->getAttributes();
         $action = app(ResolveDeliveryReviewAction::class);
         $action->submit($order->fresh(), [$item->id => 16], (int) $admin->id, 'Shop counted 16.');
         $action->approve($order->fresh(), [$item->id => 16], [], [], [], [], (int) $admin->id, 'Approved final delivered qty.');
@@ -67,9 +69,17 @@ class ShopQuantityStateWorkflowTest extends TestCase
         $this->assertSame(17.0, (float) $item->loaded_qty);
         $this->assertSame(16.0, (float) $item->delivered_qty);
         $this->assertSame(18.0, (float) $invoiceItem->approved_qty);
-        $this->assertSame(16.0, (float) $invoiceItem->delivered_qty);
-        $this->assertSame(160.0, (float) $invoiceItem->final_line_total);
-        $this->assertNotNull($invoiceItem->invoice->fresh()->finalized_at);
+        $this->assertSame(17.0, (float) $invoiceItem->delivered_qty);
+        $this->assertSame(170.0, (float) $invoiceItem->final_line_total);
+        $this->assertSame($originalInvoiceItem, $invoiceItem->getAttributes());
+        $invoice = $invoiceItem->invoice->fresh();
+        $this->assertNotNull($invoice->finalized_at);
+        $this->assertSame(160.0, $invoice->effectiveFinalTotal());
+        $this->assertSame(160.0, $invoice->effectiveBalanceAmount());
+        $creditNote = $invoice->creditNotes()->sole();
+        $this->assertTrue($creditNote->isApproved());
+        $this->assertSame(10.0, (float) $creditNote->total_credit_amount);
+        $this->assertSame(16.0, app(ShopCreditNoteService::class)->cumulativeAdjustmentsForInvoiceItem($invoiceItem)['active']['effective_quantity']);
     }
 
     public function test_synchronize_order_invoice_does_not_touch_finalized_invoice_items(): void

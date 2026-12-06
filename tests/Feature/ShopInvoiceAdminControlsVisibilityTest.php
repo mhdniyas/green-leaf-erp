@@ -16,6 +16,7 @@ use App\Models\ShopOrder;
 use App\Models\ShopOrderItem;
 use App\Models\ShopPriceGroup;
 use App\Models\User;
+use App\Services\ShopInvoices\ShopCreditNoteService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Spatie\Activitylog\Models\Activity;
 use Spatie\Permission\Models\Permission;
@@ -53,7 +54,7 @@ class ShopInvoiceAdminControlsVisibilityTest extends TestCase
             ->assertSee('Review Bill');
     }
 
-    public function test_admin_controls_are_visible_when_shop_has_not_submitted(): void
+    public function test_unsubmitted_invoice_preserves_delivery_review_and_hides_billing_edits(): void
     {
         $this->shopInvoice('SINV-20260802-DS_QUICK_MART', '2026-08-02', shopSubmitted: false);
 
@@ -71,8 +72,10 @@ class ShopInvoiceAdminControlsVisibilityTest extends TestCase
             ->assertSee('Original Qty')
             ->assertSee('Final Qty')
             ->assertSee('Final Price / Special Price')
-            ->assertSee('data-discount-modal', false)
-            ->assertSee('Edit Discount')
+            ->assertDontSee('data-discount-modal>', false)
+            ->assertDontSee('Edit Discount')
+            ->assertSee('Original Billing Protected')
+            ->assertSee('Add Credit Note')
             ->assertSeeText('Notes & Changes')
             ->assertSee('Shop not submitted')
             ->assertSee('Finalize Invoice')
@@ -82,7 +85,7 @@ class ShopInvoiceAdminControlsVisibilityTest extends TestCase
             ->assertDontSee('Adjustment History');
     }
 
-    public function test_finalized_invoice_hides_normal_edit_and_shows_admin_finalized_edit_action(): void
+    public function test_finalized_invoice_hides_billing_edits_and_offers_credit_note_action(): void
     {
         $this->shopInvoice(
             'SINV-20260802-DS_QUICK_MART',
@@ -97,7 +100,9 @@ class ShopInvoiceAdminControlsVisibilityTest extends TestCase
             ->assertSee('FINALIZED')
             ->assertDontSee('Edit Discount')
             ->assertDontSee('Finalize Invoice')
-            ->assertSee('Reopen for Editing');
+            ->assertDontSee('Reopen for Editing')
+            ->assertSee('Original Billing Protected')
+            ->assertSee('Add Credit Note');
     }
 
     public function test_finalized_invoice_detail_shows_finalized_bill_metadata(): void
@@ -160,7 +165,7 @@ class ShopInvoiceAdminControlsVisibilityTest extends TestCase
             ->assertSee('rounded-t-lg bg-white', false);
     }
 
-    public function test_admin_invoice_price_edit_route_still_updates_existing_service_path(): void
+    public function test_admin_invoice_price_edit_route_rejects_changes_to_protected_original(): void
     {
         BusinessSetting::query()->updateOrCreate(
             ['key' => 'allow_historical_invoice_repricing'],
@@ -169,6 +174,7 @@ class ShopInvoiceAdminControlsVisibilityTest extends TestCase
 
         $invoice = $this->shopInvoice('SINV-20260802-DS_QUICK_MART', '2026-08-02');
         $item = $invoice->items()->firstOrFail();
+        $before = $this->originalInvoiceSnapshot($invoice);
 
         $this->actingAs($this->admin)
             ->postJson(route('purchasing.bill-prices.invoice-prices.update', $invoice), [
@@ -181,36 +187,34 @@ class ShopInvoiceAdminControlsVisibilityTest extends TestCase
                     ],
                 ],
             ])
-            ->assertOk()
-            ->assertJsonPath('success', true);
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('invoice');
 
-        $this->assertDatabaseHas(ShopDailyProductPrice::class, [
-            'shop_id' => $invoice->shop_id,
-            'product_id' => $item->product_id,
-            'selling_price' => 30,
-            'status' => 'approved',
-        ]);
+        $this->assertSame($before, $this->originalInvoiceSnapshot($invoice));
     }
 
-    public function test_admin_discount_route_still_updates_existing_service_path(): void
+    public function test_admin_discount_route_rejects_changes_to_protected_original(): void
     {
         $invoice = $this->shopInvoice('SINV-20260802-DS_QUICK_MART', '2026-08-02');
+        $before = $this->originalInvoiceSnapshot($invoice);
 
         $this->actingAs($this->admin)
+            ->from(route('purchasing.shop-invoices.show', $invoice))
             ->patch(route('admin.accounting.shop-invoices.discount', $invoice), [
                 'discount_total' => 25,
                 'discount_note' => 'Manual discount.',
             ])
-            ->assertRedirect();
+            ->assertRedirect(route('purchasing.shop-invoices.show', $invoice))
+            ->assertSessionHasErrors('discount_total');
 
-        $this->assertSame(25.0, (float) $invoice->fresh()->discount_total);
-        $this->assertSame('Manual discount.', $invoice->fresh()->discount_note);
+        $this->assertSame($before, $this->originalInvoiceSnapshot($invoice));
     }
 
-    public function test_item_qty_and_price_edit_recalculates_invoice_totals_and_logs_change(): void
+    public function test_item_qty_and_price_edit_rejects_changes_without_rewriting_totals_or_history(): void
     {
         $invoice = $this->shopInvoice('SINV-20260802-DS_QUICK_MART', '2026-08-02');
         $item = $invoice->items()->firstOrFail();
+        $before = $this->originalInvoiceSnapshot($invoice);
 
         $this->actingAs($this->admin)
             ->patchJson(route('purchasing.shop-invoices.items.update', [$invoice, $item]), [
@@ -218,107 +222,120 @@ class ShopInvoiceAdminControlsVisibilityTest extends TestCase
                 'final_price' => 30,
                 'note' => 'Confirmed shortage with shop.',
             ])
-            ->assertOk()
-            ->assertJsonPath('success', true)
-            ->assertJsonPath('subtotal', 480)
-            ->assertJsonPath('final_total', 480);
+            ->assertUnprocessable()
+            ->assertJsonPath('success', false)
+            ->assertJsonValidationErrors('invoice');
 
-        $item->refresh();
-        $invoice->refresh();
-
-        $this->assertSame(16.0, (float) $item->delivered_price_quantity);
-        $this->assertSame(30.0, (float) $item->unit_price);
-        $this->assertSame(480.0, (float) $item->final_line_total);
-        $this->assertSame(480.0, (float) $invoice->subtotal);
-        $this->assertSame(480.0, (float) $invoice->final_total);
-
-        $activity = Activity::query()->where('event', 'item_adjusted')->firstOrFail();
-        $this->assertSame($this->admin->id, $activity->causer_id);
-        $this->assertSame('Tomato', data_get($activity->properties, 'after.product_name'));
-        $this->assertSame(17.0, (float) data_get($activity->properties, 'before.qty'));
-        $this->assertSame(16.0, (float) data_get($activity->properties, 'after.qty'));
-        $this->assertSame(25.0, (float) data_get($activity->properties, 'before.price'));
-        $this->assertSame(30.0, (float) data_get($activity->properties, 'after.price'));
+        $this->assertSame($before, $this->originalInvoiceSnapshot($invoice));
 
         $this->actingAs($this->admin)
             ->get("/purchasing/shop-invoices/{$invoice->invoice_number}")
             ->assertOk()
-            ->assertSee('Changed: Qty 17 -> 16 | Price Rs. 25.00 -> Rs. 30.00')
-            ->assertSee('Confirmed shortage with shop.')
+            ->assertDontSee('Confirmed shortage with shop.')
             ->assertSee('Final Total')
-            ->assertSee('Rs. 480.00');
+            ->assertSee('Rs. 425.00');
     }
 
-    public function test_discount_applies_after_item_recalculation_and_history_is_compact(): void
+    public function test_approved_credit_note_adjusts_effective_balance_without_editing_original_discount(): void
     {
         $invoice = $this->shopInvoice('SINV-20260802-DS_QUICK_MART', '2026-08-02');
         $item = $invoice->items()->firstOrFail();
+        $before = $this->originalInvoiceSnapshot($invoice);
 
-        $this->actingAs($this->admin)
-            ->patchJson(route('purchasing.shop-invoices.items.update', [$invoice, $item]), [
-                'final_qty' => 16,
-                'final_price' => 30,
-                'note' => 'Qty and price fixed.',
-            ])
-            ->assertOk();
+        $service = app(ShopCreditNoteService::class);
+        $draft = $service->createDraft($invoice, [
+            'reason_type' => 'price_correction',
+            'inventory_action' => 'none',
+            'notes' => 'Approved billing correction.',
+            'items' => [[
+                'shop_invoice_item_id' => $item->id,
+                'line_credit_amount' => 25,
+            ]],
+        ], $this->admin->id);
+        $approved = $service->approve($draft, $this->admin);
 
-        $this->actingAs($this->admin)
-            ->patch(route('admin.accounting.shop-invoices.discount', $invoice), [
-                'discount_total' => 25,
-                'discount_note' => 'Manual discount.',
-            ])
-            ->assertRedirect();
-
-        $invoice->refresh();
-
-        $this->assertSame(480.0, (float) $invoice->subtotal);
-        $this->assertSame(25.0, (float) $invoice->discount_total);
-        $this->assertSame(455.0, (float) $invoice->final_total);
+        $this->assertTrue($approved->isApproved());
+        $this->assertSame($before, $this->originalInvoiceSnapshot($invoice));
+        $this->assertSame(425.0, (float) $invoice->fresh()->final_total);
+        $this->assertSame(0.0, (float) $invoice->fresh()->discount_total);
+        $this->assertSame(400.0, $invoice->fresh()->effectiveFinalTotal());
+        $this->assertSame(400.0, $invoice->fresh()->effectiveBalanceAmount());
 
         $this->actingAs($this->admin)
             ->get("/purchasing/shop-invoices/{$invoice->invoice_number}")
             ->assertOk()
-            ->assertSee('Discount Rs. 0.00 -> Rs. 25.00')
-            ->assertSee('Final Total')
-            ->assertSee('Rs. 455.00');
+            ->assertSee($approved->credit_note_number)
+            ->assertSee('Original Invoice Total')
+            ->assertSee('Credit Adjustments')
+            ->assertSee('Final Net Bill')
+            ->assertSee('Rs. 400.00');
     }
 
-    public function test_unchanged_rows_have_no_change_badge_and_multiple_edits_are_preserved(): void
+    public function test_rejected_edits_preserve_historical_changes_and_unchanged_row_display(): void
     {
         $invoice = $this->shopInvoice('SINV-20260802-DS_QUICK_MART', '2026-08-02', productNames: ['Tomato', 'Onion']);
         $tomato = $invoice->items()->where('product_name', 'Tomato')->firstOrFail();
 
-        $this->actingAs($this->admin)
-            ->patchJson(route('purchasing.shop-invoices.items.update', [$invoice, $tomato]), [
-                'final_qty' => 16,
-                'final_price' => 30,
-                'note' => 'First edit.',
-            ])
-            ->assertOk();
+        foreach (['First historical edit.', 'Second historical edit.'] as $index => $note) {
+            Activity::query()->create([
+                'log_name' => 'shop_invoice',
+                'description' => 'item_adjusted',
+                'subject_type' => ShopInvoice::class,
+                'subject_id' => $invoice->id,
+                'causer_type' => User::class,
+                'causer_id' => $this->admin->id,
+                'event' => 'item_adjusted',
+                'properties' => [
+                    'source' => 'admin_item_adjustment',
+                    'reason' => $note,
+                    'before' => [
+                        'item_id' => $tomato->id,
+                        'product_id' => $tomato->product_id,
+                        'product_name' => 'Tomato',
+                        'qty' => 19 - $index,
+                        'price' => 25,
+                        'amount' => (19 - $index) * 25,
+                    ],
+                    'after' => [
+                        'item_id' => $tomato->id,
+                        'product_id' => $tomato->product_id,
+                        'product_name' => 'Tomato',
+                        'qty' => 18 - $index,
+                        'price' => 25,
+                        'amount' => (18 - $index) * 25,
+                    ],
+                ],
+            ]);
+        }
+
+        $before = $this->originalInvoiceSnapshot($invoice);
 
         $this->actingAs($this->admin)
             ->patchJson(route('purchasing.shop-invoices.items.update', [$invoice, $tomato]), [
                 'final_qty' => 15,
                 'final_price' => 31,
-                'note' => 'Second edit.',
+                'note' => 'Rejected new edit.',
             ])
-            ->assertOk();
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('invoice');
 
-        $this->assertSame(2, Activity::query()->where('event', 'item_adjusted')->count());
+        $this->assertSame($before, $this->originalInvoiceSnapshot($invoice));
 
         $this->actingAs($this->admin)
             ->get("/purchasing/shop-invoices/{$invoice->invoice_number}")
             ->assertOk()
             ->assertSee('data-change-product="Tomato"', false)
             ->assertDontSee('data-change-product="Onion"', false)
-            ->assertSee('First edit.')
-            ->assertSee('Second edit.');
+            ->assertSee('First historical edit.')
+            ->assertSee('Second historical edit.')
+            ->assertDontSee('Rejected new edit.');
     }
 
-    public function test_finalized_admin_item_edit_recalculates_total_and_adds_new_history_entry(): void
+    public function test_finalized_admin_item_edit_preserves_original_and_finalization_metadata(): void
     {
         $invoice = $this->shopInvoice('SINV-20260802-DS_QUICK_MART', '2026-08-02', finalized: true, shopSubmitted: true);
         $item = $invoice->items()->firstOrFail();
+        $before = $this->originalInvoiceSnapshot($invoice);
 
         $this->actingAs($this->admin)
             ->patchJson(route('purchasing.shop-invoices.items.update', [$invoice, $item]), [
@@ -326,11 +343,11 @@ class ShopInvoiceAdminControlsVisibilityTest extends TestCase
                 'final_price' => 30,
                 'note' => 'Post-final admin correction.',
             ])
-            ->assertOk()
-            ->assertJsonPath('final_total', 450);
+            ->assertUnprocessable()
+            ->assertJsonPath('success', false)
+            ->assertJsonValidationErrors('invoice');
 
-        $this->assertSame(450.0, (float) $invoice->fresh()->final_total);
-        $this->assertSame(1, Activity::query()->where('event', 'item_adjusted')->count());
+        $this->assertSame($before, $this->originalInvoiceSnapshot($invoice));
     }
 
     public function test_admin_finalize_on_behalf_route_still_finalizes_invoice(): void
@@ -361,6 +378,22 @@ class ShopInvoiceAdminControlsVisibilityTest extends TestCase
             ->assertSessionHasNoErrors();
 
         $this->assertNotNull($invoice->fresh()->finalized_at);
+    }
+
+    private function originalInvoiceSnapshot(ShopInvoice $invoice): array
+    {
+        return [
+            'invoice' => $invoice->fresh()->getAttributes(),
+            'items' => $invoice->items()->orderBy('id')->get()->map->getAttributes()->all(),
+            'order' => $invoice->order()->firstOrFail()->getAttributes(),
+            'order_items' => $invoice->order->items()->orderBy('id')->get()->map->getAttributes()->all(),
+            'daily_prices' => ShopDailyProductPrice::query()->where('shop_id', $invoice->shop_id)
+                ->orderBy('id')->get()->map->getAttributes()->all(),
+            'approved_prices' => DailyPriceApproval::query()->whereIn('product_id', $invoice->items()->pluck('product_id'))
+                ->orderBy('id')->get()->map->getAttributes()->all(),
+            'history' => Activity::query()->where('subject_type', ShopInvoice::class)->where('subject_id', $invoice->id)
+                ->orderBy('id')->get()->map->getAttributes()->all(),
+        ];
     }
 
     private function shopInvoice(

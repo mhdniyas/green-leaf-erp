@@ -6,8 +6,6 @@ namespace App\Services\Purchasing;
 
 use App\Actions\Purchasing\RecordGoodsReceiptAction;
 use App\DTOs\Purchasing\GoodsReceivedData;
-use App\Enums\Inventory\BatchStatus;
-use App\Enums\Inventory\StockMovementType;
 use App\Enums\Purchasing\POStatus;
 use App\Models\AdvanceReceiveMatch;
 use App\Models\BusinessSetting;
@@ -20,9 +18,9 @@ use App\Models\PurchaseBusinessDayCarryForward;
 use App\Models\PurchaseInvoice;
 use App\Models\PurchaseOrder;
 use App\Models\StockBatch;
-use App\Models\StockMovement;
 use App\Models\User;
 use App\Models\Warehouse;
+use App\Services\Inventory\LegacyStockMutationGuard;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -674,8 +672,29 @@ class PurchaserBusinessDayService
         }
 
         return DB::transaction(function () use ($grn, $payload, $items, $userId): GoodsReceived {
+            $grn = GoodsReceived::query()->lockForUpdate()->findOrFail($grn->id);
+            $preservePhysicalStock = LegacyStockMutationGuard::hasConfirmedReceipt($grn);
+
+            if ($preservePhysicalStock) {
+                $receiptItems = $grn->items()->lockForUpdate()->get()->keyBy('id');
+                $editedItemIds = [];
+
+                foreach ($items as $index => $input) {
+                    $receiptItem = isset($input['id'])
+                        ? $receiptItems->get((int) $input['id'])
+                        : $receiptItems->values()->get($index);
+                    LegacyStockMutationGuard::assertSameReceiptItem($receiptItem, $input);
+                    $editedItemIds[] = $receiptItem->id;
+                    $items[$index]['received_unit'] = $input['received_unit'] ?? $receiptItem->received_unit;
+                }
+
+                if (count(array_unique($editedItemIds)) !== $receiptItems->count()) {
+                    LegacyStockMutationGuard::reject();
+                }
+            }
+
             // 1. Revert previous matches for this bill so matching can cleanly recalculate
-            $existingMatches = AdvanceReceiveMatch::query()
+            $existingMatches = $preservePhysicalStock ? collect() : AdvanceReceiveMatch::query()
                 ->where('bill_goods_received_id', $grn->id)
                 ->lockForUpdate()
                 ->get();
@@ -746,43 +765,11 @@ class PurchaserBusinessDayService
                         ->where('goods_received_item_id', $grnItem->id)
                         ->first();
 
-                    if ($batch) {
-                        if ($batch->warehouse_receive_pending) {
-                            $batch->update([
-                                'product_id' => $productId,
-                                'total_kg' => $newQty,
-                            ]);
-                        } else {
-                            // Batch was already received into warehouse inventory.
-                            // Never overwrite consumed historical stock movements.
-                            $consumedQty = (float) StockMovement::query()
-                                ->where('batch_id', $batch->id)
-                                ->whereIn('type', [
-                                    StockMovementType::Out,
-                                    StockMovementType::Sale,
-                                    StockMovementType::Wastage,
-                                    StockMovementType::Adjustment,
-                                ])
-                                ->sum('quantity');
-
-                            $hasWastage = $batch->wastageEntries()->exists();
-                            $isSorted = $batch->status === BatchStatus::Sorted && $batch->grading_mode !== 'fixed_purchase_grade';
-
-                            if ($consumedQty <= 0.0001 && ! $hasWastage && ! $isSorted) {
-                                $batch->update([
-                                    'product_id' => $productId,
-                                    'total_kg' => $newQty,
-                                ]);
-
-                                StockMovement::query()
-                                    ->where('batch_id', $batch->id)
-                                    ->where('type', StockMovementType::In->value)
-                                    ->update([
-                                        'quantity' => $newQty,
-                                        'product_id' => $productId,
-                                    ]);
-                            }
-                        }
+                    if ($batch && ! $preservePhysicalStock) {
+                        $batch->update([
+                            'product_id' => $productId,
+                            'total_kg' => $newQty,
+                        ]);
                     }
                 }
             }
@@ -811,7 +798,9 @@ class PurchaserBusinessDayService
             }
 
             // 5. Re-run auto match
-            app(DailyInventoryComparisonService::class)->autoMatchForGrn($grn, $userId);
+            if (! $preservePhysicalStock) {
+                app(DailyInventoryComparisonService::class)->autoMatchForGrn($grn, $userId);
+            }
 
             // 6. Sync any carry forwards for this business day
             if ($grn->business_day_id) {

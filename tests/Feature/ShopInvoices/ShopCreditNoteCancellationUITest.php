@@ -28,6 +28,7 @@ use App\Services\ShopInvoices\ShopFinalBillService;
 use Database\Seeders\Cashbook\LedgerEntryTypeSeeder;
 use Database\Seeders\Cashbook\ShopConfigPresetSeeder;
 use Database\Seeders\RolePermissionSeeder;
+use Dom\HTMLDocument;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
@@ -611,8 +612,10 @@ class ShopCreditNoteCancellationUITest extends TestCase
         $showResponse->assertOk();
         $showResponse->assertSee('Credit Note Cancelled / Voided');
         $showResponse->assertSee('Void note test');
-        $showResponse->assertDontSee('Apply Credit to Invoices');
-        $showResponse->assertDontSee('Cancel Credit Note');
+        $document = HTMLDocument::createFromString($showResponse->getContent(), LIBXML_NOERROR);
+        foreach ($document->querySelectorAll('button') as $button) {
+            $this->assertNotContains(trim($button->textContent), ['Apply Credit to Invoices', 'Cancel Credit Note']);
+        }
 
         // Cannot apply credit to voided note
         $applyResponse = $this->actingAs($this->admin)->postJson(

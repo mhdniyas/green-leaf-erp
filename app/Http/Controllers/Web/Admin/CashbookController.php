@@ -795,6 +795,7 @@ final class CashbookController extends Controller
 
         $totalSettlementAllocated = (float) ShopPaymentLedgerAllocation::query()
             ->where('shop_id', $shopId)
+            ->where('status', 'active')
             ->sum('amount');
 
         $settlementOutstanding = round((float) $openSettlementTransactions->sum('remaining_due'), 2);
@@ -3488,7 +3489,7 @@ final class CashbookController extends Controller
     private function shopPaymentSummary(int $shopId, string $monthStart, string $monthEnd): array
     {
         $payments = (clone $this->shopPaymentRequestReceiptQuery($shopId, $monthStart, $monthEnd))
-            ->with('ledgerAllocations:id,payment_request_id,shop_ledger_transaction_id,amount')
+            ->with('ledgerAllocations:id,payment_request_id,shop_ledger_transaction_id,amount,status')
             ->get();
 
         $paymentIds = $payments->pluck('id');
@@ -3542,7 +3543,7 @@ final class CashbookController extends Controller
     private function bulkEligibleShopPayments(int $shopId, string $monthStart, string $monthEnd): array
     {
         $payments = (clone $this->shopPaymentRequestReceiptQuery($shopId, $monthStart, $monthEnd, false))
-            ->with('ledgerAllocations:id,payment_request_id,shop_ledger_transaction_id,amount')
+            ->with('ledgerAllocations:id,payment_request_id,shop_ledger_transaction_id,amount,status')
             ->oldest('payment_date')
             ->oldest('id')
             ->get()
@@ -9369,11 +9370,6 @@ final class CashbookController extends Controller
         $search = $filters['search'];
         $status = $validated['status'] ?? 'all';
         $legacyAsOfDate = $validated['date'] ?? null;
-
-        $shops = $this->shopSyncService->syncAndGetProfiles();
-        $companyAccounts = CompanyAccount::where('enabled', true)->orderBy('name')->get();
-        $company = config('greenleaf');
-        $currentShop = $shops->first();
 
         $baseQuery = PurchaseInvoice::query()
             ->join('suppliers', 'suppliers.id', '=', 'purchase_invoices.supplier_id')

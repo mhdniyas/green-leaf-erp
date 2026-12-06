@@ -455,6 +455,25 @@ class ShopFinalBillCalculationTest extends TestCase
         $this->assertSame(9000.00, $finalBill->finalNetPayable);
     }
 
+    public function test_calculate_many_accepts_base_collections_and_generators(): void
+    {
+        $invoice = $this->createSampleInvoice(finalTotal: 5000.00, paidAmount: 1000.00);
+        $this->createApprovedAdjustment($invoice, ShopCreditNoteDirection::Credit, 500.00);
+        $generator = (function () use ($invoice): \Generator {
+            yield $invoice;
+        })();
+
+        foreach ([collect([$invoice]), $generator, $invoice->newCollection([$invoice])] as $invoices) {
+            $results = $this->finalBillService->calculateMany($invoices);
+            $this->assertCount(1, $results);
+            $this->assertSame(4500.00, $results[$invoice->id]->finalNetPayable);
+            $this->assertSame(3500.00, $results[$invoice->id]->remainingBalance);
+        }
+
+        $this->assertEmpty($this->finalBillService->calculateMany([]));
+        $this->assertSame(5000.00, (float) $invoice->fresh()->final_total);
+    }
+
     public function test_calculate_many_invoices_preserves_invoice_keys(): void
     {
         $inv1 = $this->createSampleInvoice(finalTotal: 5000.00, paidAmount: 1000.00);

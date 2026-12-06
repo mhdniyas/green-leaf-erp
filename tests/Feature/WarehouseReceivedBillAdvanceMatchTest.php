@@ -15,6 +15,7 @@ use App\Models\PurchaseOrder;
 use App\Models\PurchaseOrderItem;
 use App\Models\Shop;
 use App\Models\StockBatch;
+use App\Models\StockMovement;
 use App\Models\Supplier;
 use App\Models\User;
 use App\Models\Warehouse;
@@ -81,15 +82,16 @@ class WarehouseReceivedBillAdvanceMatchTest extends TestCase
             ]],
         ];
 
-        $this->postJson("/api/v1/purchasing/grns/{$bill->id}/advance-matches", $payload)->assertOk();
-        $this->assertSame($billQty - $matchQty, (float) $billBatch->fresh()->total_kg);
-        $this->assertSame($advanceQty, (float) $advance->stockBatches()->firstOrFail()->fresh()->total_kg);
-        $this->assertSame($advanceQty + $billQty - $matchQty, (float) StockBatch::query()->where('warehouse_id', $this->warehouse->id)->where('warehouse_receive_pending', false)->sum('total_kg'));
-        $this->assertSame($matchQty, (float) AdvanceReceiveMatch::query()->where('bill_goods_received_id', $bill->id)->sum('base_qty'));
+        $beforeMovements = StockMovement::query()->orderBy('id')->get()->toArray();
+        foreach ([1, 2] as $attempt) {
+            $this->postJson("/api/v1/purchasing/grns/{$bill->id}/advance-matches", $payload)
+                ->assertUnprocessable()->assertJsonValidationErrors('inventory');
+            $this->assertSame($billQty, (float) $billBatch->fresh()->total_kg);
+            $this->assertSame($advanceQty + $billQty, (float) StockBatch::query()->where('warehouse_id', $this->warehouse->id)->where('warehouse_receive_pending', false)->sum('total_kg'));
+            $this->assertSame(0, AdvanceReceiveMatch::query()->where('bill_goods_received_id', $bill->id)->count());
+            $this->assertSame($beforeMovements, StockMovement::query()->orderBy('id')->get()->toArray());
+        }
 
-        $this->postJson("/api/v1/purchasing/grns/{$bill->id}/advance-matches", $payload)->assertOk();
-        $this->assertSame(1, AdvanceReceiveMatch::query()->where('bill_goods_received_id', $bill->id)->count());
-        $this->assertSame($billQty - $matchQty, (float) $billBatch->fresh()->total_kg);
     }
 
     public static function receivedBillMatchCases(): array

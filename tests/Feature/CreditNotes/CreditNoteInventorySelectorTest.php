@@ -617,7 +617,7 @@ class CreditNoteInventorySelectorTest extends TestCase
         $this->assertLessThan(15, count($queries));
     }
 
-    public function test_negative_sorted_batch_is_not_clamped_to_zero_and_grade_b_is_auto_selected(): void
+    public function test_available_positive_lots_match_fifo_and_grade_b_is_auto_selected(): void
     {
         $productNeg = Product::factory()->create([
             'category_id' => $this->catVeg->id,
@@ -658,7 +658,7 @@ class CreditNoteInventorySelectorTest extends TestCase
             'cost_per_unit' => 20,
         ]);
 
-        // Batch 2: sorted with +4 kg surplus (in=5, out=1) -> net should be 0, NOT 4
+        // A positive FIFO lot remains available even when another lot has a deficit.
         $posBatch = StockBatch::create([
             'product_id' => $productNeg->id,
             'warehouse_id' => $this->warehouseA->id,
@@ -740,8 +740,8 @@ class CreditNoteInventorySelectorTest extends TestCase
         )->assertOk();
 
         $itemsById = collect($res->json('items'))->keyBy('id');
-        $this->assertEquals(0.0, $itemsById[$productNeg->id]['available_stock']);
-        $this->assertSame('zero', $itemsById[$productNeg->id]['stock_status']);
+        $this->assertEquals(4.0, $itemsById[$productNeg->id]['available_stock']);
+        $this->assertSame('in_stock', $itemsById[$productNeg->id]['stock_status']);
         $this->assertEquals(12.0, $itemsById[$productGradeB->id]['available_stock']);
         $this->assertSame('in_stock', $itemsById[$productGradeB->id]['stock_status']);
         $this->assertEquals(12.0, $itemsById[$productGradeB->id]['grade_stock']['B']);

@@ -10,11 +10,13 @@ use App\Enums\Inventory\BatchStatus;
 use App\Enums\Inventory\ProductGrade;
 use App\Enums\Inventory\StockMovementType;
 use App\Models\BusinessSetting;
+use App\Models\Cashbook\ShopLedgerTransaction;
 use App\Models\Category;
 use App\Models\DailyPriceApproval;
 use App\Models\DailyProductPrice;
 use App\Models\Product;
 use App\Models\Shop;
+use App\Models\ShopCreditNote;
 use App\Models\ShopInvoice;
 use App\Models\ShopOrder;
 use App\Models\ShopOrderItem;
@@ -30,6 +32,7 @@ use App\Services\Inventory\StockLedgerService;
 use App\Services\Pricing\ApprovedDailyPriceResolver;
 use App\Services\Purchasing\PurchaserDailyInitialQuery;
 use App\Services\Requisition\MultiGradeOrderGate;
+use App\Services\ShopInvoices\ShopCreditNoteService;
 use App\Services\ShopInvoices\ShopInvoiceService;
 use Database\Seeders\Cashbook\LedgerEntryTypeSeeder;
 use Database\Seeders\Cashbook\ShopConfigPresetSeeder;
@@ -37,6 +40,7 @@ use Database\Seeders\RolePermissionSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
 use Illuminate\Validation\ValidationException;
+use Spatie\Activitylog\Models\Activity;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
 
@@ -639,25 +643,57 @@ final class MultiGradeEndToEndBusinessDayTest extends TestCase
         // STEP 8: Credit Note & Shortage Integrity
         // Credit note on Grade B shortage must use Grade B rate (₹25), not Grade A rate (₹40)
         // -------------------------------------------------------------
-        $updatedInvoice = $this->shopInvoiceService->updateItemFinalQuantityAndPrice(
-            $invoice,
-            $lineB,
-            16.0,
-            25.00,
-            $this->admin->id,
-            '2kg damaged Grade B returned after delivery'
-        );
+        $invoice = $this->shopInvoiceService->markFinalized($invoice, $this->admin->id, 'finalization', 'Delivery quantities confirmed');
+        $originalInvoice = $invoice->fresh()->getAttributes();
+        $originalItems = $invoice->items()->orderBy('id')->get()->map->getAttributes()->all();
+        $originalPosting = ShopLedgerTransaction::query()->where('reference_type', ShopInvoice::class)
+            ->where('reference_id', $invoice->id)->firstOrFail();
+        $originalPostingAttributes = $originalPosting->getAttributes();
+        $originalStock = StockMovement::query()->orderBy('id')->get()->map->getAttributes()->all();
+        $originalHistory = Activity::query()->where('subject_type', ShopInvoice::class)->where('subject_id', $invoice->id)
+            ->orderBy('id')->get()->map->getAttributes()->all();
 
-        $creditSummary = $updatedInvoice->creditNoteSummary();
-        $this->assertTrue($creditSummary['has_changes']);
-        $this->assertEquals(-50.00, (float) $creditSummary['net_difference']);
-        $creditRow = $creditSummary['rows']->first();
-        $this->assertStringContainsString('Grade B', $creditRow['product_name']);
-        $this->assertEquals('B', $creditRow['product_grade']);
-        $this->assertEquals(25.00, (float) $creditRow['rate']);
-        $this->assertEquals(18.0, (float) $creditRow['previous_qty']);
-        $this->assertEquals(16.0, (float) $creditRow['revised_qty']);
-        $this->assertEquals(-50.00, (float) $creditRow['difference']);
+        $creditNoteService = app(ShopCreditNoteService::class);
+        $draft = $creditNoteService->createDraft($invoice, [
+            'reason_type' => 'damage_wastage',
+            'inventory_action' => 'none',
+            'notes' => 'Authorized 2kg damaged Grade B financial adjustment after delivery',
+            'items' => [[
+                'shop_invoice_item_id' => $lineB->id,
+                'product_grade' => 'B',
+                'revised_quantity' => 16,
+            ]],
+        ], $this->admin->id);
+        $approved = $creditNoteService->approve($draft, $this->admin);
+
+        $this->assertTrue($approved->isApproved());
+        $this->assertSame($originalInvoice, $invoice->fresh()->getAttributes());
+        $this->assertSame($originalItems, $invoice->items()->orderBy('id')->get()->map->getAttributes()->all());
+        $this->assertSame($originalStock, StockMovement::query()->orderBy('id')->get()->map->getAttributes()->all());
+        $this->assertSame($originalHistory, Activity::query()->where('subject_type', ShopInvoice::class)->where('subject_id', $invoice->id)
+            ->orderBy('id')->get()->map->getAttributes()->all());
+        $creditRow = $approved->items->first();
+        $this->assertSame($lineB->id, $creditRow->shop_invoice_item_id);
+        $this->assertSame('B', $creditRow->product_grade);
+        $this->assertSame(25.0, (float) $creditRow->original_unit_price);
+        $this->assertSame(18.0, (float) $creditRow->original_quantity);
+        $this->assertSame(2.0, (float) $creditRow->adjusted_quantity);
+        $this->assertSame(50.0, (float) $creditRow->line_credit_amount);
+        $this->assertSame(16.0, $creditNoteService->cumulativeAdjustmentsForInvoiceItem($lineB)['active']['effective_quantity']);
+        $this->assertSame(100.0, $creditNoteService->cumulativeAdjustmentsForInvoiceItem($lineA)['active']['effective_quantity']);
+        $this->assertSame(80.0, $creditNoteService->cumulativeAdjustmentsForInvoiceItem($lineC)['active']['effective_quantity']);
+
+        $bill = $invoice->fresh()->finalBill();
+        $this->assertSame(5650.0, $bill->originalInvoiceTotal);
+        $this->assertSame(50.0, $bill->finalizedCreditTotal);
+        $this->assertSame(5600.0, $bill->finalNetPayable);
+        $this->assertSame(5600.0, $bill->remainingBalance);
+        $this->assertSame($originalPostingAttributes, $originalPosting->fresh()->getAttributes());
+        $creditPosting = ShopLedgerTransaction::query()->where('reference_type', ShopCreditNote::class)
+            ->where('reference_id', $approved->id)->firstOrFail();
+        $this->assertSame('income', $creditPosting->direction);
+        $this->assertSame(50.0, (float) $creditPosting->amount);
+        $this->assertSame(-5600.0, (float) $originalPosting->pl_delta + (float) $creditPosting->pl_delta);
 
         // -------------------------------------------------------------
         // STEP 9: Idempotency of Synchronization
@@ -666,7 +702,10 @@ final class MultiGradeEndToEndBusinessDayTest extends TestCase
         $resyncedInvoice = $this->shopInvoiceService->synchronizeOrderInvoice($casioOrder, $this->admin->id);
         $this->assertEquals($invoice->id, $resyncedInvoice->id);
         $this->assertCount(3, $resyncedInvoice->items()->get());
-        $this->assertEquals(5600.00, (float) $resyncedInvoice->final_total);
+        $this->assertEquals(5650.00, (float) $resyncedInvoice->final_total);
+        $this->assertSame(5600.0, $resyncedInvoice->finalBill()->finalNetPayable);
+        $this->assertSame($originalItems, $resyncedInvoice->items()->orderBy('id')->get()->map->getAttributes()->all());
+        $this->assertSame(1, ShopCreditNote::query()->where('shop_invoice_id', $invoice->id)->count());
 
         // -------------------------------------------------------------
         // STEP 10: Deactivating Feature Flag
@@ -682,7 +721,8 @@ final class MultiGradeEndToEndBusinessDayTest extends TestCase
         $freshInvoice = ShopInvoice::with('items')->find($invoice->id);
         $this->assertNotNull($freshInvoice);
         $this->assertCount(3, $freshInvoice->items);
-        $this->assertEquals(5600.00, (float) $freshInvoice->final_total);
+        $this->assertEquals(5650.00, (float) $freshInvoice->final_total);
+        $this->assertSame(5600.0, $freshInvoice->finalBill()->finalNetPayable);
 
         // But new attempt to submit Grade B item is rejected
         $this->expectException(ValidationException::class);
