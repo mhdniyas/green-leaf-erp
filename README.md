@@ -15,7 +15,7 @@ The first scope after foundation approval is the Shop Invoice API and Shop Credi
 
 ### Foundation verification
 
-The 2026-12-17 checkpoint uses V1 application commit `621d7e40`. The focused Shop, Purchaser and Warehouse suite passed 53 tests and 255 assertions. The first full Laravel run exhausted PHP’s 512 MB memory limit after recording 1,809 passing tests. A run with a higher memory limit is pending. Composer reported 139 existing advisories across 22 locked packages. Dependency remediation is separate from this checkpoint.
+The 2026-12-17 checkpoint uses V1 application commit `621d7e40`. The focused Shop, Purchaser and Warehouse suite passed 53 tests and 255 assertions. The first full Laravel run exhausted PHP’s 512 MB memory limit after recording 1,809 passing tests. The complete rerun in six isolated batches reported 4,562 passed, eight skipped and 28,402 assertions across 4,570 tests. Composer reported 139 existing advisories across 22 locked packages. Dependency remediation is separate from this checkpoint.
 
 ## About Laravel
 
