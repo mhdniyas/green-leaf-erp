@@ -170,6 +170,13 @@ This project has domain-specific skills available in `**/skills/**`. You MUST ac
 
 </laravel-boost-guidelines>
 
+## V1–V2 integration direction
+
+- V1 remains the operational application for Shop Management, Purchaser and Warehouse. Preserve the existing UI, loading performance, permissions and daily workflows. Keep V1 and V2 functional throughout the transition.
+- V2 is the new ERP and accounting engine. Integrate one approved module at a time through authorized interfaces. Reuse existing business logic and verified master records. Keep synthetic data in isolated tests and exclude Zoho Books.
+- After foundation approval, begin with the Shop Invoice API and Shop Credit Notes. Handle the Shop Accounts redesign, Purchaser integration and Warehouse integration separately. Do not begin integration implementation until the foundation is approved.
+- Start work on `integration/v1-v2` from the verified baseline. Preserve unfinished experiments on separate checkpoints and retain existing database contents and Git history.
+
 ## Green Leaf ERP Project Rules
 
 - Keep changes narrowly scoped; preserve existing uncommitted work and do not change dependencies, environment configuration, or business rules without approval.

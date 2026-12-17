@@ -7,6 +7,16 @@
 <a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/l/laravel/framework" alt="License"></a>
 </p>
 
+## GLFRESH V1 operational application
+
+V1 runs Shop Management, Purchaser and Warehouse. Preserve the existing screens, performance, permissions and daily workflows. V2 is the new ERP and accounting engine. Keep both applications functional and introduce each approved integration through the existing services and verified master records. The integration excludes Zoho Books.
+
+The first scope after foundation approval is the Shop Invoice API and Shop Credit Notes. Shop Accounts redesign, Purchaser integration and Warehouse integration are separate later phases. New work starts on `integration/v1-v2`. Unfinished experiments are archived separately.
+
+### Foundation verification
+
+The 2026-12-17 checkpoint uses V1 application commit `621d7e40`. The full Laravel suite passed 1,809 tests and 11,416 assertions. The focused Shop, Purchaser and Warehouse suite passed 53 tests and 255 assertions. Composer reported 139 existing advisories across 22 locked packages. Dependency remediation is separate from this checkpoint.
+
 ## About Laravel
 
 Laravel is a web application framework with expressive, elegant syntax. We believe development must be an enjoyable and creative experience to be truly fulfilling. Laravel takes the pain out of development by easing common tasks used in many web projects, such as:
