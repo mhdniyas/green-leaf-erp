@@ -42,6 +42,7 @@ use App\Services\Pricing\DailyPriceInheritanceService;
 use App\Services\Pricing\GradeSellingPriceService;
 use App\Services\Purchasing\BulkPaymentService;
 use App\Services\Purchasing\DailyInventoryComparisonService;
+use App\Services\Purchasing\Glv2PurchaseOutbox;
 use App\Services\Purchasing\PurchaseGradePriceResolver;
 use App\Services\Purchasing\PurchaseInvoiceService;
 use App\Services\Purchasing\PurchaserBusinessDayService;
@@ -3007,6 +3008,8 @@ class PurchaserDashboardController extends Controller
                 ->causedBy($request->user())
                 ->event('purchase_invoice.restored')
                 ->log('purchase_invoice.restored');
+
+            Glv2PurchaseOutbox::capture($ownedInvoice);
         }, attempts: 3);
 
         $date = $ownedInvoice->purchaserCart?->business_date?->format('Y-m-d')
@@ -4185,6 +4188,9 @@ class PurchaserDashboardController extends Controller
                     'business_date' => $date,
                 ]);
             }
+
+            $invoice->setRelation('purchaserCart', $cart);
+            Glv2PurchaseOutbox::capture($invoice, enroll: true);
         });
 
         return $this->resolveSubmitRedirect($request, $date, 'Cart submitted successfully.');

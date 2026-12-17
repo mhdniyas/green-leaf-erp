@@ -15,8 +15,11 @@ use App\Models\PurchaserCartItem;
 use App\Models\PurchaserCredit;
 use App\Models\Supplier;
 use App\Models\User;
+use App\Services\Purchasing\Glv2PurchaseOutbox;
+use App\Services\Purchasing\PurchaseInvoiceService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
 
@@ -33,6 +36,8 @@ class PurchaserCartSubmissionIdempotencyTest extends TestCase
     private Supplier $otherSupplier;
 
     private Product $product;
+
+    private int $cartSequence = 0;
 
     protected function setUp(): void
     {
@@ -90,7 +95,7 @@ class PurchaserCartSubmissionIdempotencyTest extends TestCase
             'business_date' => '2026-08-27',
             'status' => 'draft',
             'purchase_grade' => 'A',
-            'cart_number' => 'VC-20260827-'.rand(100, 999),
+            'cart_number' => 'VC-20260827-'.(++$this->cartSequence),
             'purchase_source' => 'shop_order',
             'payment_method' => 'Cash',
             'payment_status' => 'paid',
@@ -141,6 +146,7 @@ class PurchaserCartSubmissionIdempotencyTest extends TestCase
 
         $this->assertEquals(1, JournalEntry::query()->where('source_type', PurchaseInvoice::class)->where('source_id', $invoice->id)->count());
         $this->assertEquals(1, PurchaserCredit::query()->where('purchase_invoice_id', $invoice->id)->count());
+        $this->assertDatabaseCount('glv2_purchase_outbox', 0);
     }
 
     public function test_second_identical_submit_is_idempotent_and_does_not_404_or_duplicate(): void
@@ -159,6 +165,8 @@ class PurchaserCartSubmissionIdempotencyTest extends TestCase
                 $item->id => ['unit_price' => 50.00],
             ],
         ];
+
+        config(['glv2_purchases.capture' => true]);
 
         // First submit
         $res1 = $this->actingAs($this->purchaser)->post(route('purchaser.carts.submit'), $payload);
@@ -179,9 +187,57 @@ class PurchaserCartSubmissionIdempotencyTest extends TestCase
         $this->assertEquals(1, PurchaseInvoice::query()->where('purchaser_cart_id', $cart->id)->count());
         $this->assertEquals(1, PurchaserCredit::query()->where('purchaser_id', $this->purchaser->id)->count());
         $this->assertEquals(1, JournalEntry::query()->where('source_type', PurchaseInvoice::class)->count());
+        $event = Glv2PurchaseOutbox::query()->sole();
+        $this->assertSame('500.00', Glv2PurchaseOutbox::snapshot($event)['legacy_paid']);
+        $this->assertSame($cart->fresh()->purchaseInvoice->public_uuid, $event->source_uuid);
         $this->assertSame($originalFinancialRecords, $this->financialRecordsSnapshot());
         $this->assertSame($originalCart, $cart->fresh()->getAttributes());
         $this->assertSame($originalItem, $item->fresh()->getAttributes());
+    }
+
+    public function test_credit_bill_correction_and_cancellation_are_captured_in_order(): void
+    {
+        config(['glv2_purchases.capture' => true]);
+        [$cart, $item] = $this->createDraftCart();
+        $this->actingAs($this->purchaser)->post(route('purchaser.carts.submit'), [
+            'business_date' => '2026-08-27', 'cart_id' => $cart->id, 'supplier_id' => $this->supplier->id,
+            'payment_method' => 'Credit', 'bill_number' => 'BILL-CREDIT-PREVIEW',
+            'items' => [$item->id => ['unit_price' => 50.00]],
+        ])->assertSessionHas('success');
+
+        $invoice = $cart->fresh()->purchaseInvoice;
+        $level = DB::transactionLevel();
+        DB::beginTransaction();
+        app(PurchaseInvoiceService::class)->updatePayment($invoice, [
+            'payment_method' => 'Credit', 'paid_amount' => 0, 'discount_amount' => 20, 'payment_note' => null, 'payment_details' => null,
+        ]);
+        $this->assertDatabaseCount('glv2_purchase_outbox', 2);
+        DB::rollBack($level);
+        $this->assertDatabaseCount('glv2_purchase_outbox', 1);
+        $this->assertSame('0.00', $invoice->refresh()->discount_amount);
+
+        app(PurchaseInvoiceService::class)->updatePayment($invoice, [
+            'payment_method' => 'Credit', 'paid_amount' => 0, 'discount_amount' => 20, 'payment_note' => null, 'payment_details' => null,
+        ]);
+        // V1 records a discount change as payment activity and blocks cancelling it.
+        $this->delete(route('purchaser.invoices.destroy', $invoice))->assertSessionHasErrors('invoice');
+        $this->assertDatabaseCount('glv2_purchase_outbox', 2);
+
+        [$other, $otherItem] = $this->createDraftCart(['cart_number' => 'VC-20260827-CANCEL']);
+        $this->post(route('purchaser.carts.submit'), [
+            'business_date' => '2026-08-27', 'cart_id' => $other->id, 'supplier_id' => $this->supplier->id,
+            'payment_method' => 'Credit', 'bill_number' => 'BILL-CANCEL-PREVIEW',
+            'items' => [$otherItem->id => ['unit_price' => 50.00]],
+        ])->assertSessionHas('success');
+        $cancelInvoice = $other->fresh()->purchaseInvoice;
+        $this->delete(route('purchaser.invoices.destroy', $cancelInvoice))->assertSessionHas('success');
+
+        $events = Glv2PurchaseOutbox::query()->orderBy('id')->get();
+        $this->assertSame([1, 2, 1, 2], $events->pluck('revision')->all());
+        $snapshots = $events->map(Glv2PurchaseOutbox::snapshot(...));
+        $this->assertSame(['500.00', '480.00', '500.00', '500.00'], $snapshots->pluck('net')->all());
+        $this->assertSame([false, false, false, true], $snapshots->pluck('cancelled')->all());
+        $this->assertSame(['0.00', '0.00', '0.00', '0.00'], $snapshots->pluck('legacy_paid')->all());
     }
 
     public function test_opening_submitted_bill_page_redirects_safely_without_404(): void

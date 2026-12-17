@@ -15,6 +15,7 @@ use App\Models\StockBatch;
 use App\Models\User;
 use App\Models\VendorSettlementAllocation;
 use App\Services\Purchasing\DailyInventoryComparisonService;
+use App\Services\Purchasing\Glv2PurchaseOutbox;
 use App\Services\Purchasing\ShopPurchaserDailyVerificationService;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
@@ -146,6 +147,8 @@ class CancelPurchaseInvoiceAction
             if ($businessDayId !== null) {
                 app(DailyInventoryComparisonService::class)->reconcileBusinessDay((int) $businessDayId, $user->id);
             }
+
+            Glv2PurchaseOutbox::capture($lockedInvoice);
 
             return [
                 'invoice' => $lockedInvoice->fresh(['goodsReceived', 'cancelledBy']),

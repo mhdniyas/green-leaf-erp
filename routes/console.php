@@ -3,6 +3,7 @@
 use App\Console\Commands\CancelOverduePurchaserWorkCommand;
 use App\Console\Commands\RunAutoLoadAllCommand;
 use App\Console\Commands\SeedDailyPriceMatrixNextDayCommand;
+use App\Console\Commands\SyncGlv2PurchaseOutbox;
 use Illuminate\Foundation\Inspiring;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Log;
@@ -28,3 +29,9 @@ Schedule::command(CancelOverduePurchaserWorkCommand::class)
     ->withoutOverlapping(10)
     ->onOneServer()
     ->onFailure(fn () => Log::error('purchaser.cleanup.failed'));
+
+Schedule::command(SyncGlv2PurchaseOutbox::class)
+    ->everyMinute()
+    ->environments(['local'])
+    ->when(fn (): bool => (bool) config('glv2_purchases.sync'))
+    ->withoutOverlapping(5);

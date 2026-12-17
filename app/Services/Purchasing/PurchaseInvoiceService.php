@@ -235,6 +235,8 @@ class PurchaseInvoiceService
                 );
             }
 
+            Glv2PurchaseOutbox::capture($updatedInvoice);
+
             return $updatedInvoice;
         });
     }
@@ -382,6 +384,8 @@ class PurchaseInvoiceService
                     'fixed_at' => now()->toIso8601String(),
                 ])
                 ->log('invoice.calculation_fixed');
+
+            Glv2PurchaseOutbox::capture($invoice);
 
             return [
                 'invoice' => $invoice->fresh(),
